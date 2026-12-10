@@ -320,18 +320,29 @@ jobs:
       OPENSSL_MODE: system
       TITAN_JOBS: "4"
       TITAN_PREFIX: C:/titan-sdk
+      LUAROCKS_CONFIG: C:/titan-sdk/etc/luarocks/config-5.5.lua
+      LC_ALL: C.UTF-8
+      LANG: C.UTF-8
 
     steps:
       - uses: actions/checkout@v6
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
         with:
           persist-credentials: false
 
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
+          location: C:/gpu-msys2
+          cache: true
           update: false
           install: >-
-            git make unzip mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
+            git make perl curl tar unzip
+            mingw-w64-clang-x86_64-7zip
+            mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
             mingw-w64-clang-x86_64-make mingw-w64-clang-x86_64-mesa
             mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-openssl

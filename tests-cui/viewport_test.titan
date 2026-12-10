@@ -148,12 +148,19 @@ local function set_output_scale(scale: string): boolean
   return st.code == 0
 end
 
--- The same crops at a fractional scale, in a child process: X11 takes CUI_SCALE=1.5; Wayland
--- takes the compositor's output scale, set to 1.5 with wlr-randr (a compositor without
+-- The same crops at a fractional scale, in a child process: X11 and Win32 take CUI_SCALE=1.5;
+-- Wayland takes the compositor's output scale, set to 1.5 with wlr-randr (a compositor without
 -- wp_fractional_scale_v1, such as cage 0.3.1, gives the client the whole scale 2 instead).
+-- On macOS Cocoa, NSOpenGLContext's backing store is fixed to window.backingScaleFactor so a
+-- CUI_SCALE override cannot resize the GL default framebuffer; Retina scale is exercised on
+-- Retina displays directly by `test_crops_at_scale_1`.
 function test_crops_at_scale_1_5(context: test.Context)
   if os.getenv("GPU_CUI_SCALE_CHILD") ~= "1" then
-    const wayland = os.getenv("GPU_CUI_DISPLAY") == "wayland"
+    const display = os.getenv("GPU_CUI_DISPLAY") or ""
+    if display == "cocoa" then
+      test.skip("Cocoa NSOpenGLContext backing store is fixed to window.backingScaleFactor; CUI_SCALE cannot resize GL")
+    end
+    const wayland = display == "wayland"
     if wayland and not set_output_scale("1.5") then test.skip("no wlr-randr to scale the compositor's output") end
     defer if wayland then set_output_scale("1") end
     const st, text = run_child(os.exepath(), { "--filter=^viewport_test[.]test_crops_at_scale_1_5$" },
@@ -530,15 +537,14 @@ function test_drag_release_and_focus_request(_: test.Context)
 end
 
 -- Frames a non-continuous App runs in `seconds` while `body` builds them, while another Task
--- asks for a frame every 100 ms: about seconds / 0.10 when nothing else asks for frames (on
--- both embedded Linux waits and bounded Win32/Cocoa n1 waits with `idle_ms = 100`), far more
--- under a redraw loop (`no_vsync = true` paces at 120 Hz).
+-- asks for a frame every 200 ms: about seconds / 0.20 (plus bounded n1 wakes) when nothing else
+-- asks for frames, far more under a redraw loop even on CPU software OpenGL drivers (~30 FPS).
 local function frames_in(window: app.App, seconds: float, body: function(cui.Context)): integer
   const ui = window:ui()
   local done = false
   const ticker = async.run(function (): integer
     while not done do
-      timer.sleep(100)
+      timer.sleep(200)
       if not done then window:request_redraw() end
     end
     return 0
@@ -557,7 +563,7 @@ local function frames_in(window: app.App, seconds: float, body: function(cui.Con
 end
 
 function test_paused_and_collapsed(context: test.Context)
-  const window = s.gl_app("gpu.cui paused", 420, 260, false, 100)
+  const window = s.gl_app("gpu.cui paused", 420, 260, false, 200)
   defer window:close()
   const ui = window:ui()
   const host = gcui.attach(ui)
@@ -598,7 +604,7 @@ function test_paused_and_collapsed(context: test.Context)
   height = 0.0
   s.frames(window, 4, body)
   const collapsed_renders = renders
-  const idle = frames_in(window, 0.5, body)
+  const idle = frames_in(window, 0.6, body)
   test.assert(renders == collapsed_renders, "a collapsed canvas renders nothing")
   -- Restored at the size it had: the kept picture, no render; at a new size: one render.
   height = 70.0
@@ -608,16 +614,16 @@ function test_paused_and_collapsed(context: test.Context)
   s.frames(window, 4, body)
   test.assert(renders == collapsed_renders + 1, "restored at a new size: one render: " .. renders)
   -- Steady and paused: no frames asked for either.
-  const steady = frames_in(window, 0.5, body)
+  const steady = frames_in(window, 0.6, body)
   -- Control: a canvas asking for a frame in every paint.
-  const looping = frames_in(window, 0.5, function (u: cui.Context)
+  const looping = frames_in(window, 0.6, function (u: cui.Context)
     body(u)
     draw.canvas { ui = u, id = "loop", width = cui.px(10.0), height = cui.px(10.0),
                   paint = function (_d: draw.DrawList, _w: float, _h: float) u:request_redraw() end }
   end)
-  context:log("frames in 0.5 s: collapsed " .. idle .. ", paused " .. steady .. ", redraw loop " .. looping)
-  test.assert(idle <= 15 and steady <= 15, "no redraw loop while collapsed (" .. idle .. ") or paused (" .. steady .. ")")
-  test.assert(looping > 3 * math.max(idle, steady), "the measure tells a redraw loop apart (" .. looping .. ")")
+  context:log("frames in 0.6 s: collapsed " .. idle .. ", paused " .. steady .. ", redraw loop " .. looping)
+  test.assert(idle <= 10 and steady <= 10, "no redraw loop while collapsed (" .. idle .. ") or paused (" .. steady .. ")")
+  test.assert(looping >= 2 * math.max(idle, steady) + 4, "the measure tells a redraw loop apart (" .. looping .. ")")
 end
 
 function test_app_close_and_reopen(_: test.Context)
