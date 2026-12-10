@@ -1,0 +1,17 @@
+build/
+dist/
+.titan/
+.titan-links/
+.titan-build.lock
+*.relocation
+*.src.rock
+*.rock
+*.o
+*.so
+*.a
+*.dll
+*.dylib
+*.exe
+*.wasm
+*.wasm.trace
+*.wasm.map
