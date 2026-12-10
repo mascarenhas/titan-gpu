@@ -46,7 +46,7 @@ BUILD_GPU_BROWSER = $(BUILD_GPU0) $(if $(CUI_BROWSER),--cui "$(CUI_BROWSER)")
 BROWSER_OPTS = $(if $(CHROME),--chrome "$(CHROME)") $(if $(CUI_WEBGL),--cui-webgl "$(CUI_WEBGL)")
 
 .PHONY: all build browser lint lint-browser tests test browser-tests browser-test gen gen-check audit-linux \
-	cui-tests cui-test examples consumer clean
+	cui-tests cui-test examples consumer doc-check clean
 
 all: build
 
@@ -94,6 +94,10 @@ examples:
 
 consumer: build examples
 	$(BUILD_GPU) consumer
+
+doc-check:
+	$(LUA) scripts/doc_check.lua --titanc "$(TITANC)" \
+		$(if $(CUI),--cui "$(CUI)") $(if $(CUI_BROWSER),--cui-browser "$(CUI_BROWSER)")
 
 clean:
 	rm -rf $(BUILD)

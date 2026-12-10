@@ -107,11 +107,22 @@ end
 
 local function cmdline(argv, env)
    local parts = {}
-   for i = 1, #argv do parts[i] = quote(argv[i]) end
+   for i = 1, #argv do
+      local a = argv[i]
+      if i == 1 and WINDOWS then a = tostring(a):gsub("/", "\\") end
+      parts[i] = quote(a)
+   end
    local line = table.concat(parts, " ")
-   if env and #env > 0 and not WINDOWS then
+   if env and #env > 0 then
       local pre = {}
-      for i = 1, #env do pre[i] = quote(env[i]) end
+      for i = 1, #env do
+         if WINDOWS then
+            pre[i] = 'set "' .. tostring(env[i]) .. '" &&'
+         else
+            pre[i] = quote(env[i])
+         end
+      end
+      if WINDOWS then return table.concat(pre, " ") .. " " .. line end
       line = "env " .. table.concat(pre, " ") .. " " .. line
    end
    return line
@@ -563,20 +574,23 @@ end
 local function cmd_consumer(o)
    if o.target == "browser" then fail("consumer is native here") end
    local env = { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_6=" .. o.out .. ";;" }
-   for _, mode in ipairs({ "dynamic", "static" }) do
+   local modes = WINDOWS and { "dynamic" } or { "dynamic", "static" }
+   local exe_suffix = WINDOWS and ".exe" or ""
+   for _, mode in ipairs(modes) do
       local dir = o.out .. "/consumer-" .. mode
-      local argv = { o.titanc, "-q", "-o", dir, "--tree", ROOT .. "/examples/gpu-only", "--exe", dir .. "/gpu-only" }
+      local exe = dir .. "/gpu-only" .. exe_suffix
+      local argv = { o.titanc, "-q", "-o", dir, "--tree", ROOT .. "/examples/gpu-only", "--exe", exe }
       if mode == "static" then argv[#argv + 1] = "--static" end
       argv[#argv + 1] = "main"
       run(argv, env)
-      run({ dir .. "/gpu-only" }, { "TITAN_PATH_0_6=" .. o.out .. ";;" })
+      run({ exe }, { "TITAN_PATH_0_6=" .. o.out .. ";;" })
       if o.platform == "linux" then
-         local dyn = capture({ "readelf", "-d", dir .. "/gpu-only" })
+         local dyn = capture({ "readelf", "-d", exe })
          for lib in dyn:gmatch("%(NEEDED%)%s+Shared library: %[([^%]]+)%]") do
-            if lib:match("cui") or lib:match("GL") or lib:match("EGL") then fail(dir .. "/gpu-only needs " .. lib) end
+            if lib:match("cui") or lib:match("GL") or lib:match("EGL") then fail(exe .. " needs " .. lib) end
          end
       end
-      io.write("consumer (", mode, "): ", dir, "/gpu-only built and ran without cui\n")
+      io.write("consumer (", mode, "): ", exe, " built and ran without cui\n")
    end
 end
 
@@ -594,28 +608,64 @@ local function mkdir_p(dir)
    end
 end
 
+local function check_browser_archive(path, archive)
+   if archive:sub(1, 8) ~= "!<arch>\n" then fail(path .. " is not an ar archive") end
+   local pos, count, longnames = 9, 0, ""
+   while pos + 59 <= #archive do
+      local header = archive:sub(pos, pos + 59)
+      local size = tonumber((header:sub(49, 58):gsub("%s+$", "")))
+      if not size or header:sub(59, 60) ~= "`\n" then fail(path .. ": bad ar member header") end
+      local name, data = header:sub(1, 16):gsub("%s+$", ""), pos + 60
+      local skip = 0
+      if name == "//" then
+         longnames = archive:sub(data, data + size - 1)
+         name = nil
+      elseif name == "/" or name == "/SYM64/" or name:match("^__%.SYMDEF") then
+         name = nil
+      elseif name:match("^#1/%d+$") then
+         skip = tonumber(name:sub(4))
+         name = archive:sub(data, data + skip - 1):gsub("%z+$", "")
+      elseif name:match("^/%d+$") then
+         name = (longnames:sub(tonumber(name:sub(2)) + 1):match("^([^\n]*)"):gsub("/$", ""))
+      else
+         name = name:gsub("/$", "")
+      end
+      if name then
+         if archive:sub(data + skip, data + skip + 7) ~= "\0asm\1\0\0\0" then
+            fail(path .. ": member " .. name .. " is not WebAssembly version 1")
+         end
+         count = count + 1
+      end
+      pos = data + size + size % 2
+   end
+   if count == 0 then fail(path .. " has no WebAssembly members") end
+   return count
+end
+
 -- The native rock: the provider into <to>/dist/modules, which titan-install publishes.
 local function cmd_stage(o)
    local from, to = o.from or fail("stage needs --from DIR"), o.to or fail("stage needs --to DIR")
    mkdir_p(to .. "/dist/modules")
    local files = WINDOWS and { "gpu.dll" } or { "gpu.so", "gpu.a" }
    for _, f in ipairs(files) do copy_file(from .. "/" .. f, to .. "/dist/modules/" .. f) end
-   io.write("stage: ", to, "/dist/modules (", table.concat(files, ", "), ")\n")
+   copy_file(ROOT .. "/LICENSE", to .. "/LICENSE")
+   io.write("stage: ", to, "/dist/modules (", table.concat(files, ", "), ") and ", to, "/LICENSE\n")
 end
 
 -- The browser rock: gpu.a (every member WebAssembly) into <to> (dist/browser) and the
 -- manifests into <to>/gpu/, which titan-install publishes below lib/titan-browser/0.6/.
 local function cmd_stage_browser(o)
    local from, to = o.from or fail("stage-browser needs --from DIR"), o.to or fail("stage-browser needs --to DIR")
-   local archive = read_file(from .. "/gpu.a") or fail("no browser provider " .. from .. "/gpu.a")
-   if archive:sub(1, 8) ~= "!<arch>\n" or not archive:find("\0asm\1\0\0\0", 1, true) then
-      fail(from .. "/gpu.a is not a WebAssembly archive")
-   end
+   local archive_path = from .. "/gpu.a"
+   local archive = read_file(archive_path) or fail("no browser provider " .. archive_path)
+   local members = check_browser_archive(archive_path, archive)
    mkdir_p(to .. "/gpu")
    write_file(to .. "/gpu.a", archive)
    copy_file(ROOT .. "/web/gpu-webgl.bindings.mjs", to .. "/gpu/webgl.bindings.mjs")
    copy_file(ROOT .. "/web/gpu-capture.bindings.mjs", to .. "/gpu/capture.bindings.mjs")
-   io.write("stage-browser: ", to, "/gpu.a, ", to, "/gpu/webgl.bindings.mjs and capture.bindings.mjs\n")
+   copy_file(ROOT .. "/LICENSE", to .. "/gpu/LICENSE")
+   io.write(("stage-browser: %s/gpu.a (%d WebAssembly members), %s/gpu/{webgl,capture}.bindings.mjs and LICENSE\n"):format(
+      to, members, to))
 end
 
 

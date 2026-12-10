@@ -34,8 +34,19 @@ build = {
    type = "command",
    build_command = '"$(LUA)" scripts/build_gpu.lua build --target browser --titanc "$(SCRIPTS_DIR)/titanc" --output build/rock-browser',
    install_command = '"$(LUA)" scripts/build_gpu.lua stage-browser --from build/rock-browser --to "$(PREFIX)/dist/browser"',
+   platforms = {
+      windows = {
+         build_command = '"$(LUA)" scripts\\build_gpu.lua build --target browser --titanc "$(SCRIPTS_DIR)\\titanc.exe" --output build\\rock-browser',
+         install_command = '"$(LUA)" scripts\\build_gpu.lua stage-browser --from build\\rock-browser --to "$(PREFIX)\\dist\\browser"',
+      },
+   },
 }
 
 hooks = {
    post_install = '"$(SCRIPTS_DIR)/titan-install" --path "$(PREFIX)"',
+   platforms = {
+      windows = {
+         post_install = '"$(SCRIPTS_DIR)\\titan-install.bat" --path "$(PREFIX)"',
+      },
+   },
 }

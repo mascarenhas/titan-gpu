@@ -37,11 +37,24 @@ build = {
    type = "command",
    build_command = '"$(LUA)" scripts/build_gpu.lua build --titanc "$(SCRIPTS_DIR)/titanc" --output build/rock',
    install_command = '"$(LUA)" scripts/build_gpu.lua stage --from build/rock --to "$(PREFIX)"',
+   platforms = {
+      windows = {
+         build_command = '"$(LUA)" scripts\\build_gpu.lua build --titanc "$(SCRIPTS_DIR)\\titanc.exe" --output build\\rock',
+         install_command = '"$(LUA)" scripts\\build_gpu.lua stage --from build\\rock --to "$(PREFIX)"',
+      },
+   },
    copy_directories = {
+      "doc",
       "examples",
+      "skills",
    },
 }
 
 hooks = {
    post_install = '"$(SCRIPTS_DIR)/titan-install" --path "$(PREFIX)"',
+   platforms = {
+      windows = {
+         post_install = '"$(SCRIPTS_DIR)\\titan-install.bat" --path "$(PREFIX)"',
+      },
+   },
 }
