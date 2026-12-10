@@ -1,0 +1,638 @@
+-- gpu.cui on a real App drawing with OpenGL (X11 under Xvfb, Wayland under cage): the
+-- composite and its single V flip, crops at scale 1 and 1.5, ownership against CUI, two hosts,
+-- `show(); close()` in one frame, transactional leases, wheel / click focus / keys, paused
+-- re-renders, collapsed canvases without redraw loops, App close and reopen, and the software
+-- renderer's nil device.
+local async = import "async"
+local cui = import "cui"
+local app = import "cui.app"
+local draw = import "cui.draw"
+local layout = import "cui.layout"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local math = import "math"
+local os = import "os"
+local s = import "app_support"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+
+-- Where `it`'s rectangle has its point at fractions (fx, fy).
+local function inside(it: gcui.Interaction, fx: float, fy: float): (float, float)
+  return it.x + it.w * fx, it.y + it.h * fy
+end
+
+function test_composite_and_flip(context: test.Context)
+  const window = s.gl_app("gpu.cui composite")
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  const painter = s.painter(host)
+  defer painter:close()
+  local it: gcui.Interaction? = nil
+  local renders = 0
+  local tw, th = 0, 0
+  s.frames(window, 4, function (u: cui.Context)
+    it = view:show(u, "scene", function (target: gpu.Target)
+      renders = renders + 1
+      tw, th = target.width, target.height
+      painter:halves(target, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    end, true, cui.px(160.0), cui.px(100.0))
+  end)
+  const dev? = host:device()
+  test.assert(dev ~= nil, "an App drawing with OpenGL gives a device")
+  if dev == nil then return end
+  context:log("device: " .. dev:describe())
+  const scale = ui:dpi_scale()
+  test.assert(renders == 3, "no render on the canvas's first frame (no rectangle yet), then one per frame: " .. renders)
+  test.assert(tw == math_round(160.0 * scale) and th == math_round(100.0 * scale),
+    "the target is the canvas in pixels: " .. tw .. "x" .. th)
+  const r? = it
+  test.assert(r ~= nil and r.w == 160.0 and r.h == 100.0, "Interaction reports the canvas rectangle")
+  if r == nil then return end
+  test.assert(r.scale == scale, "Interaction.scale is the Context's pixels per point")
+  const shot? = window:screenshot()
+  test.assert(shot ~= nil, "screenshot")
+  if shot == nil then return end
+  s.save(shot, "composite")
+  const x1, y1 = inside(r, 0.5, 0.2)
+  s.expect_at(shot, scale, x1, y1, s.RED, "the target's top is at the top: a single V flip")
+  const x2, y2 = inside(r, 0.5, 0.8)
+  s.expect_at(shot, scale, x2, y2, s.BLUE, "and its bottom at the bottom")
+  const x3, y3 = inside(r, 0.02, 0.02)
+  s.expect_at(shot, scale, x3, y3, s.RED, "the picture reaches the canvas's top-left corner")
+end
+
+local function math_round(v: float): integer
+  return math.tointeger(math.floor(v + 0.5)) or 0
+end
+
+-- Crops through `Viewport:paint`, top-left origin, flipped once.
+local function check_crops(window: app.App, label: string)
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  const painter = s.painter(host)
+  defer painter:close()
+  local main: gcui.Interaction? = nil
+  local top_right: draw.CanvasResult? = nil
+  local bottom_half: draw.CanvasResult? = nil
+  s.frames(window, 4, function (u: cui.Context)
+    layout.row { ui = u, id = "crops", body = function ()
+      main = view:show(u, "scene", function (target: gpu.Target) painter:quadrants(target) end, true, cui.px(96.0),
+                       cui.px(96.0))
+      top_right = draw.canvas { ui = u, id = "top-right", width = cui.px(64.0), height = cui.px(64.0),
+                                paint = function (d: draw.DrawList, w: float, h: float)
+        view:paint(d, 0.0, 0.0, w, h, 0.5, 0.0, 1.0, 0.5)
+      end }
+      bottom_half = draw.canvas { ui = u, id = "bottom-half", width = cui.px(96.0), height = cui.px(48.0),
+                                  paint = function (d: draw.DrawList, w: float, h: float)
+        view:paint(d, 0.0, 0.0, w, h, 0.0, 0.5, 1.0, 1.0)
+      end }
+    end }
+  end)
+  const scale = ui:dpi_scale()
+  const shot? = window:screenshot()
+  test.assert(shot ~= nil, label .. ": screenshot")
+  const m? = main
+  const tr? = top_right
+  const bh? = bottom_half
+  if shot == nil or m == nil or tr == nil or bh == nil then return end
+  s.save(shot, "crops-" .. label)
+  test.assert(m.scale == scale and math.abs(m.w * m.scale - 96.0 * scale) < 0.01, label .. ": Interaction.scale")
+  s.expect_at(shot, scale, m.x + 20.0, m.y + 20.0, s.RED, label .. ": whole picture, top-left quadrant")
+  s.expect_at(shot, scale, m.x + 76.0, m.y + 76.0, s.WHITE, label .. ": whole picture, bottom-right quadrant")
+  const fractions: {float} = { 0.1, 0.5, 0.9 }
+  for i = 1, #fractions do
+    const f = fractions[i]
+    s.expect_at(shot, scale, tr.x + tr.w * f, tr.y + tr.h * f, s.GREEN, label .. ": crop (0.5, 0) .. (1, 0.5) is the top-right quadrant")
+  end
+  s.expect_at(shot, scale, bh.x + 10.0, bh.y + 6.0, s.BLUE, label .. ": the bottom half's top-left marker")
+  s.expect_at(shot, scale, bh.x + 86.0, bh.y + 42.0, s.WHITE, label .. ": the bottom half's bottom-right marker")
+end
+
+function test_crops_at_scale_1(_: test.Context)
+  if os.getenv("GPU_CUI_SCALE_CHILD") == "1" then return end
+  const window = s.gl_app("gpu.cui crops")
+  defer window:close()
+  check_crops(window, "scale-1")
+end
+
+-- Runs `file` with `args` and options, returning its exit status and merged output.
+local function run_child(file: string, args: {string}, a: os.SpawnOption, b: os.SpawnOption,
+                         c: os.SpawnOption): (os.ExitStatus, string)
+  const proc = os.spawn(file, args, os.with_parent_stdin, os.with_merged_output, a, b, c)
+  const buf = strings.writer()
+  const out? = proc.stdout
+  if out ~= nil then
+    defer out:close()
+    while true do
+      const chunk? = out:read()
+      if chunk == nil then break end
+      buf:write(chunk)
+    end
+  end
+  return proc:wait(), buf:drain()
+end
+
+-- The output scale of the running compositor (Wayland, through wlr-randr).
+local function set_output_scale(scale: string): boolean
+  const st, _ = run_child("/bin/sh", { "-c", "o=$(wlr-randr | head -n 1 | cut -d ' ' -f 1) && wlr-randr --output \"$o\" --scale "
+                                       .. scale }, os.with_env("LC_ALL", "C"), os.with_env("LC_ALL", "C"),
+                          os.with_env("LC_ALL", "C"))
+  return st.code == 0
+end
+
+-- The same crops at a fractional scale, in a child process: X11 takes CUI_SCALE=1.5; Wayland
+-- takes the compositor's output scale, set to 1.5 with wlr-randr (a compositor without
+-- wp_fractional_scale_v1, such as cage 0.3.1, gives the client the whole scale 2 instead).
+function test_crops_at_scale_1_5(context: test.Context)
+  if os.getenv("GPU_CUI_SCALE_CHILD") ~= "1" then
+    const wayland = os.getenv("GPU_CUI_DISPLAY") == "wayland"
+    if wayland and not set_output_scale("1.5") then test.skip("no wlr-randr to scale the compositor's output") end
+    defer if wayland then set_output_scale("1") end
+    const st, text = run_child(os.exepath(), { "--filter=^viewport_test[.]test_crops_at_scale_1_5$" },
+                               os.with_env("CUI_SCALE", "1.5"), os.with_env("LC_ALL", "C"),
+                               os.with_env("GPU_CUI_SCALE_CHILD", "1"))
+    test.assert(st.code == 0 and st.signal_number == 0, "scale 1.5 child failed:\n" .. text)
+    test.assert(strings.find(text, "1 test ran", 1, true) ~= nil and strings.find(text, "SKIPPED", 1, true) == nil,
+      "the scale 1.5 child ran its test:\n" .. text)
+    const at? = strings.find(text, "dpi scale ", 1, true)
+    if at ~= nil then context:log(strings.sub(text, at, at + 13)) end
+    return
+  end
+  const window = s.gl_app("gpu.cui crops 1.5")
+  defer window:close()
+  s.frames(window, 1, function (_: cui.Context) end)
+  const scale = window:ui():dpi_scale()
+  if os.getenv("GPU_CUI_DISPLAY") == "wayland" then
+    test.assert(scale == 1.5 or scale == 2.0, "output scale 1.5 gives dpi scale 1.5 (or 2 without fractional scaling), got "
+                .. scale)
+  else
+    test.assert(scale == 1.5, "CUI_SCALE=1.5 gives dpi scale 1.5, got " .. scale)
+  end
+  context:log("dpi scale " .. strings.format("%.2f", scale))
+  check_crops(window, "scale-1.5")
+end
+
+function test_ownership_against_cui(_: test.Context)
+  const window = s.gl_app("gpu.cui ownership")
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const other = gcui.attach(ui)
+  defer other:close()
+  const view = host:viewport()
+  defer view:close()
+  const painter = s.painter(host)
+  defer painter:close()
+  local inside_pass = ""
+  local second_host = ""
+  local in_paint = "<not run>"
+  local last: gpu.Target? = nil
+  s.frames(window, 3, function (u: cui.Context)
+    view:show(u, "scene", function (target: gpu.Target)
+      last = target
+      const dev? = host:device()
+      if dev == nil then return end
+      dev:pass(target, function (_: gpu.Pass)
+        inside_pass = s.error_of(function () draw.create_target(u, 8, 8) end)
+        second_host = s.error_of(function () other:device() end)
+      end)
+      painter:halves(target, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+    end, true, cui.px(120.0), cui.px(80.0))
+    draw.canvas { ui = u, id = "reentry", width = cui.px(20.0), height = cui.px(20.0),
+                  paint = function (_d: draw.DrawList, _w: float, _h: float)
+      const t? = last
+      const dev? = host:device()
+      if t ~= nil and dev ~= nil then in_paint = s.error_of(function () dev:pass(t, function (_: gpu.Pass) end) end) end
+    end }
+  end)
+  test.assert(inside_pass == "gl.busy", "CUI refuses an Image while a pass holds the context: " .. inside_pass)
+  test.assert(second_host == "gl.busy", "a second host cannot open a device inside the pass: " .. second_host)
+  const shot? = window:screenshot()
+  test.assert(in_paint == "callback.reentry", "no pass inside a paint callback: " .. in_paint)
+  test.assert(shot ~= nil, "CUI keeps presenting after the refusals")
+  -- The wrong Context is refused before a canvas is registered; a closed viewport too.
+  const offscreen = cui.Context.offscreen(64, 64)
+  defer offscreen:close()
+  s.expect("gpu.device", function () view:show(offscreen, "x", function (_: gpu.Target) end) end, "another Context")
+  const dead = host:viewport()
+  dead:close()
+  dead:close()
+  s.expect("gpu.closed", function () dead:target_for(4, 4) end, "a closed viewport")
+end
+
+function test_two_hosts_and_close_in_frame(_: test.Context)
+  const window = s.gl_app("gpu.cui two hosts")
+  defer window:close()
+  const ui = window:ui()
+  const first = gcui.attach(ui)
+  defer first:close()
+  const second = gcui.attach(ui)
+  defer second:close()
+  const a, b = first:viewport(), second:viewport()
+  const pa, pb = s.painter(first), s.painter(second)
+  defer pa:close()
+  defer pb:close()
+  local ia: gcui.Interaction? = nil
+  local ib: gcui.Interaction? = nil
+  local ic: gcui.Interaction? = nil
+  local third: gcui.Viewport? = nil
+  local frame = 0
+  s.frames(window, 4, function (u: cui.Context)
+    frame = frame + 1
+    layout.row { ui = u, id = "pair", body = function ()
+      ia = a:show(u, "a", function (t: gpu.Target) pa:halves(t, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) end, true, cui.px(80.0),
+                  cui.px(60.0))
+      ib = b:show(u, "b", function (t: gpu.Target) pb:halves(t, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) end, true, cui.px(80.0),
+                  cui.px(60.0))
+      -- A viewport shown and closed in the same frame (the last one) still paints that frame.
+      if frame == 4 then
+        const v = first:viewport()
+        third = v
+        ic = v:show(u, "c", function (t: gpu.Target) pa:halves(t, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0) end, true, cui.px(80.0),
+                    cui.px(60.0))
+        v:close()
+      else
+        draw.canvas { ui = u, id = "c", width = cui.px(80.0), height = cui.px(60.0) }
+      end
+    end }
+  end)
+  const da? = first:device()
+  const db? = second:device()
+  test.assert(da ~= nil and db ~= nil and da ~= db, "two hosts, two devices on one context")
+  const scale = ui:dpi_scale()
+  const shot? = window:screenshot()
+  test.assert(shot ~= nil, "screenshot")
+  const ra? = ia
+  const rb? = ib
+  const rc? = ic
+  if shot == nil or ra == nil or rb == nil or rc == nil then return end
+  s.save(shot, "two-hosts")
+  local x, y = inside(ra, 0.5, 0.5)
+  s.expect_at(shot, scale, x, y, s.RED, "the first host's picture")
+  x, y = inside(rb, 0.5, 0.5)
+  s.expect_at(shot, scale, x, y, s.GREEN, "the second host's picture")
+  -- The closed viewport had no rectangle in its own first frame: it rendered nothing, and paints
+  -- nothing, without error. Its canvas keeps the place the plain canvas had.
+  const v? = third
+  test.assert(v ~= nil and rc.w == 80.0, "show() then close() in one frame is legal")
+  b:close()
+  a:close()
+end
+
+function test_show_then_close_paints_the_frame(_: test.Context)
+  const window = s.gl_app("gpu.cui show close")
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  const painter = s.painter(host)
+  defer painter:close()
+  local it: gcui.Interaction? = nil
+  local frame = 0
+  s.frames(window, 4, function (u: cui.Context)
+    frame = frame + 1
+    it = view:show(u, "scene", function (t: gpu.Target) painter:halves(t, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0) end, true,
+                   cui.px(100.0), cui.px(60.0))
+    if frame == 4 then view:close() end
+  end)
+  const shot? = window:screenshot()
+  const r? = it
+  test.assert(shot ~= nil and r ~= nil, "screenshot")
+  if shot == nil or r == nil then return end
+  const x, y = inside(r, 0.5, 0.5)
+  s.expect_at(shot, ui:dpi_scale(), x, y, s.WHITE, "the frame's picture is painted after close() in the same frame")
+  s.expect("gpu.closed", function () view:show(ui, "scene", function (_: gpu.Target) end) end, "show after close")
+end
+
+function test_leases_are_transactional(_: test.Context)
+  const window = s.gl_app("gpu.cui leases")
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+  s.frames(window, 1, function (_: cui.Context) end)
+  const t1? = view:target_for(64, 48)
+  test.assert(t1 ~= nil and t1.width == 64 and t1.height == 48 and t1.opaque and t1.depth, "an opaque target with depth")
+  if t1 == nil then return end
+  const dev? = host:device()
+  if dev == nil then return end
+  const objects = dev:live_objects()
+  -- Staging a lease CUI refuses (too wide) raises and keeps the current one.
+  s.expect("draw.create_target", function () view:target_for(20000, 48) end, "an Image wider than CUI allows")
+  test.assert(t1:is_usable() and view:target_for(64, 48) == t1 and dev:live_objects() == objects,
+    "the last good lease survives a failed staging, with no object left behind")
+  s.expect("gpu.borrowed", function () t1.color:write(0, 0, 1, 1, "\0\0\0\0") end, "a lease is never written")
+  const t2? = view:target_for(32, 32)
+  test.assert(t2 ~= nil and t2 ~= t1 and not t1:is_usable() and dev:live_objects() == objects,
+    "a new size swaps the lease and ends the old one")
+  test.assert(view:target_for(0, 10) == nil, "no target for an empty size")
+end
+
+-- Input needs no device: the canvas, its wheel region and its focus work the same on an
+-- offscreen Context (no GPU context: `show` renders nothing), where input injection is exact.
+function test_wheel_focus_and_keys(_: test.Context)
+  const ui = cui.Context.offscreen(480, 300, 1.0, cui.THEME_LIGHT, cui.ACCENT_NEUTRAL)
+  defer ui:close()
+  ui:input_focus(true)
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  local it: gcui.Interaction? = nil
+  local beside: draw.CanvasResult? = nil
+  local wheel = 0.0
+  local focused_frames = 0
+  local keys_seen = 0
+  local renders = 0
+  const body = function (u: cui.Context)
+    layout.row { ui = u, id = "input", body = function ()
+      const r = view:show(u, "scene", function (_: gpu.Target) renders = renders + 1 end, true, cui.px(120.0),
+                          cui.px(90.0), true)
+      it = r
+      wheel = wheel + r.wheel_y
+      if r.focused then
+        focused_frames = focused_frames + 1
+        if u:key_down(cui.KEY_A) then keys_seen = keys_seen + 1 end
+      end
+      beside = draw.canvas { ui = u, id = "beside", width = cui.px(120.0), height = cui.px(90.0), focusable = true }
+    end }
+  end
+  const frames = function (n: integer)
+    for _ = 1, n do ui:frame(body) end
+  end
+  frames(3)
+  test.assert(host:device() == nil and renders == 0, "an offscreen Context has no device: nothing rendered")
+  const r0? = it
+  const b0? = beside
+  if r0 == nil or b0 == nil then return end
+  -- The wheel beside the viewport does not reach the scene; over it, it does.
+  ui:input_mouse_move(b0.x + 20.0, b0.y + 20.0)
+  frames(1)
+  ui:input_scroll(0.0, 2.0)
+  frames(2)
+  test.assert(wheel == 0.0, "the wheel beside the viewport reached it: " .. wheel)
+  const cx, cy = inside(r0, 0.5, 0.5)
+  ui:input_mouse_move(cx, cy)
+  frames(1)
+  ui:input_scroll(0.0, 1.0)
+  frames(2)
+  test.assert(wheel == 1.0, "the wheel over the viewport arrives once, +y up: " .. wheel)
+  -- Keys before focus are not the scene's.
+  ui:input_key(cui.KEY_A, true)
+  frames(2)
+  ui:input_key(cui.KEY_A, false)
+  frames(1)
+  test.assert(focused_frames == 0 and keys_seen == 0, "not focused before a click")
+  -- A click focuses the canvas; held keys then belong to the scene.
+  ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  frames(1)
+  ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  frames(3)
+  test.assert(focused_frames > 0, "a click focuses the viewport")
+  ui:input_key(cui.KEY_A, true)
+  frames(2)
+  ui:input_key(cui.KEY_A, false)
+  frames(1)
+  test.assert(keys_seen > 0, "a held key is seen while focused")
+  -- A click elsewhere takes the focus away.
+  ui:input_mouse_move(b0.x + 20.0, b0.y + 20.0)
+  frames(1)
+  ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  frames(1)
+  ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  frames(3)
+  const before = focused_frames
+  frames(2)
+  test.assert(focused_frames == before, "focus left with a click elsewhere")
+end
+
+-- Drags, releases (also of a click within one frame) and a requested focus, on an offscreen
+-- Context.
+function test_drag_release_and_focus_request(_: test.Context)
+  const ui = cui.Context.offscreen(480, 300, 1.0, cui.THEME_LIGHT, cui.ACCENT_NEUTRAL)
+  defer ui:close()
+  ui:input_focus(true)
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  local it: gcui.Interaction? = nil
+  local want_focus = true
+  const body = function (u: cui.Context)
+    layout.row { ui = u, id = "drag", body = function ()
+      if want_focus then
+        view:focus(u, "scene")
+        want_focus = false
+      end
+      it = view:show(u, "scene", function (_: gpu.Target) end, true, cui.px(200.0), cui.px(120.0), true)
+    end }
+  end
+  const frame = function (): gcui.Interaction
+    ui:frame(body)
+    const r? = it
+    if r == nil then raise "no Interaction" end
+    return r
+  end
+  frame()
+  local r = frame()
+  test.assert(r.focused, "Viewport:focus gives the canvas the keyboard without a click")
+  test.assert(r.scale == 1.0 and not r.pressed and not r.released and r.drag_dx == 0.0, "an idle canvas at scale 1")
+  s.expect("gpu.device", function () view:focus(cui.Context.offscreen(8, 8), "scene") end, "focus on another Context")
+  -- Press at (40, 30): no drag on the press frame.
+  ui:input_mouse_move(r.x + 40.0, r.y + 30.0)
+  frame()
+  ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  r = frame()
+  test.assert(r.pressed and r.drag_dx == 0.0 and r.drag_dy == 0.0 and not r.released, "the press frame has no drag")
+  ui:input_mouse_move(r.x + 50.0, r.y + 25.0)
+  r = frame()
+  test.assert(r.pressed and r.drag_dx == 10.0 and r.drag_dy == -5.0, "drag " .. r.drag_dx .. ", " .. r.drag_dy)
+  r = frame()
+  test.assert(r.pressed and r.drag_dx == 0.0 and r.drag_dy == 0.0, "no movement, no drag")
+  -- Dragging outside the canvas keeps the capture.
+  ui:input_mouse_move(r.x + 260.0, r.y + 25.0)
+  r = frame()
+  test.assert(r.pressed and r.drag_dx == 210.0, "the drag goes on outside the canvas: " .. r.drag_dx)
+  ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  r = frame()
+  test.assert(not r.pressed and r.released and r.drag_dx == 0.0, "released once")
+  r = frame()
+  test.assert(not r.released, "and only once")
+  -- A click within one frame: clicked and released together, never a drag.
+  ui:input_mouse_move(r.x + 20.0, r.y + 20.0)
+  frame()
+  ui:input_mouse_button(cui.MOUSE_LEFT, true)
+  ui:input_mouse_button(cui.MOUSE_LEFT, false)
+  local clicked, released, dragged = false, 0, false
+  for _ = 1, 3 do
+    r = frame()
+    if r.clicked then clicked = true end
+    if r.released then released = released + 1 end
+    if r.drag_dx ~= 0.0 or r.drag_dy ~= 0.0 then dragged = true end
+  end
+  test.assert(clicked and released == 1 and not dragged and not r.pressed,
+    "a quick click: clicked, released once, no drag (released " .. released .. ")")
+end
+
+-- Frames a non-continuous App runs in `seconds` while `body` builds them, while another Task
+-- asks for a frame every 50 ms: about seconds / 0.05 when nothing else asks for frames, far
+-- more under a redraw loop.
+local function frames_in(window: app.App, seconds: float, body: function(cui.Context)): integer
+  const ui = window:ui()
+  local done = false
+  const ticker = async.run(function (): integer
+    while not done do
+      timer.sleep(50)
+      if not done then window:request_redraw() end
+    end
+    return 0
+  end)
+  const start = ui:time()
+  local n = 0
+  while ui:time() - start < seconds do
+    test.assert(window:frame(), "window frame")
+    body(ui)
+    n = n + 1
+    if n > 100000 then break end
+  end
+  done = true
+  async.join(ticker)
+  return n
+end
+
+function test_paused_and_collapsed(context: test.Context)
+  const window = s.gl_app("gpu.cui paused", 420, 260, false, 40)
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  const painter = s.painter(host)
+  defer painter:close()
+  local height = 100.0
+  local renders = 0
+  local fail_next = false
+  const body = function (u: cui.Context)
+    view:show(u, "scene", function (t: gpu.Target)
+      if fail_next then
+        fail_next = false
+        raise "render failed on purpose"
+      end
+      renders = renders + 1
+      painter:halves(t, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    end, false, cui.px(160.0), cui.px(height))
+  end
+  s.frames(window, 6, body)
+  test.assert(renders == 1, "paused: rendered once, when the lease was new: " .. renders)
+  height = 60.0
+  s.frames(window, 6, body)
+  test.assert(renders == 2, "paused: exactly one more render after a resize: " .. renders)
+  -- A failed render is retried (the lease stays fresh until one succeeds).
+  height = 70.0
+  fail_next = true
+  local failed = false
+  for _ = 1, 3 do
+    window:request_redraw()
+    test.assert(window:frame(), "window frame")
+    do body(ui) catch failed = true end
+  end
+  test.assert(failed and renders == 3, "a failed first render is retried on the next frame: " .. renders)
+  -- Collapsed: nothing rendered and no frames asked for.
+  height = 0.0
+  s.frames(window, 4, body)
+  const collapsed_renders = renders
+  const idle = frames_in(window, 0.5, body)
+  test.assert(renders == collapsed_renders, "a collapsed canvas renders nothing")
+  -- Restored at the size it had: the kept picture, no render; at a new size: one render.
+  height = 70.0
+  s.frames(window, 4, body)
+  test.assert(renders == collapsed_renders, "restored at the same size: the picture was kept: " .. renders)
+  height = 90.0
+  s.frames(window, 4, body)
+  test.assert(renders == collapsed_renders + 1, "restored at a new size: one render: " .. renders)
+  -- Steady and paused: no frames asked for either.
+  const steady = frames_in(window, 0.5, body)
+  -- Control: a canvas asking for a frame in every paint.
+  const looping = frames_in(window, 0.5, function (u: cui.Context)
+    body(u)
+    draw.canvas { ui = u, id = "loop", width = cui.px(10.0), height = cui.px(10.0),
+                  paint = function (_d: draw.DrawList, _w: float, _h: float) u:request_redraw() end }
+  end)
+  context:log("frames in 0.5 s: collapsed " .. idle .. ", paused " .. steady .. ", redraw loop " .. looping)
+  test.assert(idle <= 15 and steady <= 15, "no redraw loop while collapsed (" .. idle .. ") or paused (" .. steady .. ")")
+  test.assert(looping > 3 * math.max(idle, steady), "the measure tells a redraw loop apart (" .. looping .. ")")
+end
+
+function test_app_close_and_reopen(_: test.Context)
+  const first = s.gl_app("gpu.cui first")
+  const ui1 = first:ui()
+  const host1 = gcui.attach(ui1)
+  const view1 = host1:viewport()
+  const painter1 = s.painter(host1)
+  s.frames(first, 3, function (u: cui.Context)
+    view1:show(u, "scene", function (t: gpu.Target) painter1:halves(t, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) end, true,
+               cui.px(100.0), cui.px(60.0))
+  end)
+  const dev1? = host1:device()
+  test.assert(dev1 ~= nil, "a device before the close")
+  -- The App closes first; everything of it after.
+  first:close()
+  test.assert(host1:device() == nil and (dev1 == nil or not dev1:is_live()), "no device once the App is closed")
+  view1:close()
+  painter1:close()
+  host1:close()
+  -- A second App draws correctly.
+  const second = s.gl_app("gpu.cui second")
+  defer second:close()
+  const ui2 = second:ui()
+  const host2 = gcui.attach(ui2)
+  defer host2:close()
+  const view2 = host2:viewport()
+  defer view2:close()
+  const painter2 = s.painter(host2)
+  defer painter2:close()
+  local it: gcui.Interaction? = nil
+  s.frames(second, 3, function (u: cui.Context)
+    it = view2:show(u, "scene", function (t: gpu.Target) painter2:halves(t, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0) end, true,
+                    cui.px(100.0), cui.px(60.0))
+  end)
+  const shot? = second:screenshot()
+  const r? = it
+  test.assert(shot ~= nil and r ~= nil, "screenshot")
+  if shot == nil or r == nil then return end
+  const x, y = inside(r, 0.5, 0.5)
+  s.expect_at(shot, ui2:dpi_scale(), x, y, s.GREEN, "the reopened App's picture")
+end
+
+function test_software_renderer_has_no_device(_: test.Context)
+  const window = s.gl_app("gpu.cui software", 320, 200, false, 40, app.RENDERER_SOFTWARE)
+  defer window:close()
+  const ui = window:ui()
+  test.assert(window:is_software(), "the software renderer")
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  local renders = 0
+  const body = function (u: cui.Context)
+    view:show(u, "scene", function (_: gpu.Target) renders = renders + 1 end, true, cui.px(100.0), cui.px(60.0))
+  end
+  s.frames(window, 3, body)
+  test.assert(host:device() == nil and renders == 0, "no device, nothing rendered")
+  test.assert(view:target_for(10, 10) == nil, "no target")
+  test.assert(frames_in(window, 0.4, body) <= 16, "and no redraw loop")
+  async.yield()
+end

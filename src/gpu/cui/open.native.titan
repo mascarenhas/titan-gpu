@@ -1,0 +1,17 @@
+-- Contributor of `gpu.cui` (native): a device on the OpenGL context of a Context's renderer,
+-- and an Image's texture lent to it.
+
+-- The Context is the device's owner as it is (`gl_epoch`, `gl_acquire`, `gl_release`,
+-- `gl_owns_errors`).
+local function open_device(ui: cui.Context): gpu.Device
+  return gpu.open_gl(draw.gl_loader(ui), ui)
+end
+
+local function nothing()
+end
+
+-- The Image's texture as an opaque Texture of `dev`, and what ends the loan besides closing it
+-- (natively nothing: the texture is a GL name).
+local function lend(dev: gpu.Device, image: draw.Image): (gpu.Texture, function())
+  return gpu.borrow_texture(dev, draw.gl_texture_name(image), image.width, image.height), nothing
+end

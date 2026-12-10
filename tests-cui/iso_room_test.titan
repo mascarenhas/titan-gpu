@@ -1,0 +1,161 @@
+-- titan-cui issue #1 acceptance (Design R2 §11): the isometric room corner of
+-- examples/viewport-demo/iso_room.titan rendered into a gpu.cui Viewport of a real App, checked
+-- at five fixed probes both in the target (read back) and on screen (the App's screenshot):
+-- a lit floor texel, a shadowed floor texel behind the front wall, a texel pair across the hard
+-- shadow edge, a faded front-wall texel (partial alpha over the lit floor) and its unfaded
+-- neighbor. Moving the player in front of the wall unfades it; the shadow stays.
+local async = import "async"
+local cui = import "cui"
+local app = import "cui.app"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local iso = import "iso_room"
+local math = import "math"
+local s = import "app_support"
+local strings = import "string"
+local test = import "test"
+
+local function q(v: float): integer
+  return math.tointeger(math.floor(v * 255.0 + 0.5)) or 0
+end
+
+local function clamp255(v: float): integer
+  if v < 0.0 then return 0 end
+  if v > 255.0 then return 255 end
+  return math.tointeger(math.floor(v + 0.5)) or 0
+end
+
+-- `rgb` (bytes) times a lightmap level stored as bytes.
+local function lit_color(rgb: const? {integer}, lr: float, lg: float, lb: float): (integer, integer, integer)
+  return clamp255(rgb[1] * q(lr) / 255.0), clamp255(rgb[2] * q(lg) / 255.0), clamp255(rgb[3] * q(lb) / 255.0)
+end
+
+local function pack(r: integer, g: integer, b: integer): integer
+  return (r << 24) | (g << 16) | (b << 8) | 0xff
+end
+
+-- Pixel (x, y from the top) of top-to-bottom RGBA rows.
+local function rows_pixel(rgba: string, width: integer, x: integer, y: integer): integer
+  const i = (y * width + x) * 4 + 1
+  const r, g, b, a = strings.byte(rgba, i, i + 3)
+  return (r << 24) | (g << 16) | (b << 8) | a
+end
+
+local record Probe
+  const name: string
+  const x: integer
+  const y: integer
+  const want: integer
+end
+
+local function floor_px(v: float): integer
+  return math.tointeger(math.floor(v)) or 0
+end
+
+-- The five probes (six pixels) for a target of `w` x `h` with the player behind the wall.
+local function probes(w: integer, h: integer, behind: boolean): {Probe}
+  const f = iso.fit(w, h)
+  const out: {Probe} = {}
+  const add = function (name: string, x: float, y: float, want: integer)
+    out[#out + 1] = Probe { name = name, x = floor_px(x), y = floor_px(y), want = want }
+  end
+  local r, g, b = lit_color(iso.FLOOR_A, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  local x, y = f:pixel(4.5, 2.5)
+  add("lit floor texel (tile 4, 2)", x, y, pack(r, g, b))
+  r, g, b = lit_color(iso.FLOOR_B, iso.AMBIENT, iso.AMBIENT, iso.AMBIENT)
+  x, y = f:pixel(2.5, 5.5)
+  add("shadowed floor texel behind the front wall (tile 2, 5)", x, y, pack(r, g, b))
+  -- The shadow edge runs from the wall's end (4, 4) away from the light (4.5, 1.5): x = 3.7 at y = 5.5.
+  r, g, b = lit_color(iso.FLOOR_A, iso.AMBIENT, iso.AMBIENT, iso.AMBIENT)
+  x, y = f:pixel(3.55, 5.5)
+  add("shadow edge, dark side", x, y, pack(r, g, b))
+  r, g, b = lit_color(iso.FLOOR_A, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  x, y = f:pixel(3.85, 5.5)
+  add("shadow edge, lit side", x, y, pack(r, g, b))
+  -- Front wall tile x = 3 (in front of the player when behind), over floor tile (2, 3), lit.
+  const wr, wg, wb = iso.WALL[1] * iso.SHADE_X, iso.WALL[2] * iso.SHADE_X, iso.WALL[3] * iso.SHADE_X
+  const fr, fg, fb = lit_color(iso.FLOOR_B, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  x, y = f:scene_pixel(-27.0, 104.0)
+  if behind then
+    const a = iso.FADE_ALPHA
+    add("faded front-wall texel (tile 3)", x, y,
+        pack(clamp255(wr * a + fr * (1.0 - a)), clamp255(wg * a + fg * (1.0 - a)), clamp255(wb * a + fb * (1.0 - a))))
+  else
+    add("front-wall texel (tile 3), unfaded once the player is in front", x, y, pack(clamp255(wr), clamp255(wg), clamp255(wb)))
+  end
+  x, y = f:scene_pixel(-40.0, 100.0)
+  add("unfaded neighbor (tile 2)", x, y, pack(clamp255(wr), clamp255(wg), clamp255(wb)))
+  return out
+end
+
+local function check(context: test.Context, where: string, list: const? {Probe}, get: function(Probe): integer)
+  for i = 1, #list do
+    const p = list[i]
+    const got = get(p)
+    context:log(strings.format("%s: %s at (%d, %d) = %s (expected %s)", where, p.name, p.x, p.y, s.hex(got), s.hex(p.want)))
+    test.assert(s.near(got, p.want, 4), strings.format("%s: %s at (%d, %d) is %s, expected %s", where, p.name, p.x, p.y,
+                                                       s.hex(got), s.hex(p.want)))
+  end
+end
+
+-- Renders the room at player (px, py) in a 600 x 400 point viewport of `window` and checks the
+-- probes in the target and on screen.
+local function render_and_check(context: test.Context, window: app.App, host: gcui.Host, view: gcui.Viewport,
+                                px: float, py: float, label: string)
+  const ui = window:ui()
+  local scene: iso.Scene? = nil
+  defer do
+    const sc? = scene
+    if sc ~= nil then sc:close() end
+  end
+  local readback = ""
+  local tw, th = 0, 0
+  local it: gcui.Interaction? = nil
+  s.frames(window, 3, function (u: cui.Context)
+    it = view:show(u, "room", function (target: gpu.Target)
+      const dev? = host:device()
+      if dev == nil then return end
+      local sc? = scene
+      if sc == nil then
+        sc = iso.open(dev)
+        scene = sc
+      end
+      sc:render(target, px, py)
+      readback = dev:read_pixels(target)
+      tw, th = target.width, target.height
+    end, true, cui.px(600.0), cui.px(400.0))
+  end)
+  const behind = py < iso.FRONT_Y
+  const list = probes(tw, th, behind)
+  test.assert(tw > 0 and #readback == tw * th * 4, label .. ": the target was rendered and read back")
+  check(context, label .. " target", list, function (p: Probe): integer return rows_pixel(readback, tw, p.x, p.y) end)
+  const shot? = window:screenshot()
+  const r? = it
+  test.assert(shot ~= nil and r ~= nil, label .. ": screenshot")
+  if shot == nil or r == nil then return end
+  s.save(shot, "iso-room-" .. label)
+  const scale = ui:dpi_scale()
+  const ox = math.tointeger(math.floor(r.x * scale + 0.5)) or 0
+  const oy = math.tointeger(math.floor(r.y * scale + 0.5)) or 0
+  check(context, label .. " screen", list, function (p: Probe): integer return s.pixel(shot, ox + p.x, oy + p.y) end)
+end
+
+function test_issue_1_room_corner(context: test.Context)
+  const window = s.gl_app("issue #1 room", 640, 440)
+  defer window:close()
+  const host = gcui.attach(window:ui())
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  -- Behind the wall: only the tile in front of the player fades.
+  test.assert(iso.fades(2, 2.9, 3.3) and not iso.fades(1, 2.9, 3.3) and not iso.fades(0, 2.9, 3.3),
+    "the player behind the wall fades front tile x = 3 only")
+  test.assert(not iso.lit(4.5, 1.5, 2.5, 5.5, iso.walls()) and iso.lit(4.5, 1.5, 4.5, 2.5, iso.walls()),
+    "the front wall blocks the light")
+  render_and_check(context, window, host, view, 2.9, 3.3, "behind")
+  -- In front of the wall: nothing fades; the wall still casts its shadow.
+  test.assert(not iso.fades(0, 2.6, 5.0) and not iso.fades(1, 2.6, 5.0) and not iso.fades(2, 2.6, 5.0),
+    "a player in front of the wall fades nothing")
+  render_and_check(context, window, host, view, 2.6, 5.0, "in-front")
+  async.yield()
+end

@@ -1,0 +1,200 @@
+-- gpu.batch: textured quads with UV rectangles and tints, rotated sprites, fans and polygons,
+-- draw ranges, CPU growth, and GPU buffers that are made again only when outgrown.
+local host = import "gl_host"
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local gmath = import "gpu.math"
+local s = import "gpu_support"
+local test = import "test"
+
+-- 2 x 2 texels, rows from v = 0: red, green / blue, white.
+local function quad_texture(dev: gpu.Device): gpu.Texture
+  return dev:create_texture(2, 2, s.texels(1, 255, 0, 0, 255) .. s.texels(1, 0, 255, 0, 255)
+                                  .. s.texels(1, 0, 0, 255, 255) .. s.texels(1, 255, 255, 255, 255))
+end
+
+local function view(w: integer, h: integer): gmath.Mat4
+  return gmath.ortho(0.0, w * 1.0, h * 1.0, 0.0, -1.0, 1.0)
+end
+
+function test_cpu_side(_: test.Context)
+  const b = batch.new(4)
+  b:quad(0.0, 0.0, 1.0, 1.0)
+  test.assert(b:vertex_count() == 4 and b:index_count() == 6, "a quad is 4 vertices and 6 indices")
+  for i = 1, 100 do b:quad(i * 1.0, 0.0, 1.0, 1.0) end
+  test.assert(b:vertex_count() == 404 and b:index_count() == 606, "the lists grow past their first capacity")
+  const v = b:vertex(1.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+  test.assert(v == 404, "vertex returns its index")
+  s.expect("gpu.range", function () b:triangle(0, 1, 405) end, "a triangle of a missing vertex")
+  s.expect("gpu.range", function () b:polygon({ 0.0, 0.0, 1.0, 1.0 }, 1.0, 1.0, 1.0, 1.0) end, "a two-point polygon")
+  s.expect("gpu.range", function () b:fan(0.0, 0.0, { 0.0, 0.0, 1.0 }, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0) end,
+           "odd coordinates")
+  b:clear()
+  test.assert(b:vertex_count() == 0 and b:index_count() == 0, "clear empties the lists")
+  b:close()
+  s.expect("gpu.closed", function () b:quad(0.0, 0.0, 1.0, 1.0) end, "a closed batch")
+end
+
+function test_quads_sprites_and_ranges(_: test.Context)
+  local _, dev = s.fresh()
+  const tex = quad_texture(dev)
+  const nearest = dev:create_sampler(gpu.FILTER_NEAREST)
+  const pipeline = batch.pipeline(dev)
+  const target = s.plain_target(dev, 16, 16)
+  const b = batch.new(4)
+  defer b:close()
+  -- Range 1: the whole texture upright over the top-left 8 x 8, then the green texel alone,
+  -- tinted half, over the top-right 8 x 8.
+  b:quad(0.0, 0.0, 8.0, 8.0)
+  b:quad(8.0, 0.0, 8.0, 8.0, 0.5, 0.0, 1.0, 0.5, 0.5, 0.5, 0.5, 1.0)
+  const first_range = b:index_count()
+  -- Range 2: the texture rotated a quarter turn clockwise (y down) about its center, bottom-left.
+  b:sprite(4.0, 12.0, 8.0, 8.0, 3.14159265358979 / 2.0)
+  -- Many more sprites than the first capacity, all outside the picture.
+  for i = 1, 50 do b:quad(-100.0 - i, 0.0, 1.0, 1.0) end
+  b:upload(dev, view(16, 16))
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_texture(0, tex, nearest)
+    b:draw(p, 0, first_range)
+    b:draw(p, first_range)
+  end, gpu.rgba(0.0, 0.0, 0.0, 0.0))
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 16, 1, 1, 255, 0, 0, 255, "v = 0 (the first row uploaded) at the top")
+  s.expect_pixel(px, 16, 6, 1, 0, 255, 0, 255, "u = 1 on the right")
+  s.expect_pixel(px, 16, 1, 6, 0, 0, 255, 255, "v = 1 at the bottom")
+  s.expect_pixel(px, 16, 12, 4, 0, 128, 0, 255, "a UV rectangle tinted by the vertex color", 2)
+  -- Rotated clockwise: the top-left (red) texel goes to the top-right.
+  s.expect_pixel(px, 16, 6, 9, 255, 0, 0, 255, "rotated: red top-right")
+  s.expect_pixel(px, 16, 1, 9, 0, 0, 255, 255, "rotated: blue top-left")
+  s.expect_pixel(px, 16, 6, 14, 0, 255, 0, 255, "rotated: green bottom-right")
+  s.expect_pixel(px, 16, 1, 14, 255, 255, 255, 255, "rotated: white bottom-left")
+  s.expect_pixel(px, 16, 12, 12, 0, 0, 0, 0, "nothing drawn elsewhere")
+  s.expect("gpu.range", function () dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_texture(0, tex, nearest)
+    b:draw(p, 0, b:index_count() + 3)
+  end) end, "drawing past what was uploaded")
+  b:quad(0.0, 0.0, 1.0, 1.0)
+  s.expect("gpu.range", function () dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    b:draw(p, 0, b:index_count())
+  end) end, "geometry added after the upload is not drawable yet")
+end
+
+function test_fans_light_a_lightmap(_: test.Context)
+  local _, dev = s.fresh()
+  const color = batch.pipeline(dev, gpu.BLEND_OPAQUE, false)
+  const multiply = batch.pipeline(dev, gpu.BLEND_MULTIPLY, false)
+  const target = s.plain_target(dev, 16, 16)
+  const b = batch.new()
+  defer b:close()
+  -- A light at (4, 4) seeing the square (0, 0) .. (8, 8): one flat color (a hard edge).
+  b:fan(4.0, 4.0, { 0.0, 0.0, 8.0, 0.0, 8.0, 8.0, 0.0, 8.0 }, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+  const lit = b:index_count()
+  -- A gradient fan: white center, black rim, over (8, 8) .. (16, 16).
+  b:fan(12.0, 12.0, { 8.0, 8.0, 16.0, 8.0, 16.0, 16.0, 8.0, 16.0 }, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  const gradient = b:index_count()
+  -- The ambient level, multiplied over the right half.
+  b:polygon({ 8.0, 0.0, 16.0, 0.0, 16.0, 8.0, 8.0, 8.0 }, 0.25, 0.25, 0.25, 1.0)
+  b:upload(dev, view(16, 16))
+  dev:pass(target, function (p)
+    p:set_pipeline(color)
+    b:draw(p, 0, gradient)
+    p:set_pipeline(multiply)
+    b:draw(p, gradient)
+  end, gpu.rgba(0.8, 0.4, 0.2, 1.0))
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 16, 1, 1, 255, 255, 255, 255, "inside the flat fan")
+  s.expect_pixel(px, 16, 7, 6, 255, 255, 255, 255, "the flat fan reaches its ring")
+  s.expect_pixel(px, 16, 12, 4, 51, 26, 13, 255, "the multiplied ambient (0.8, 0.4, 0.2) x 0.25", 2)
+  s.expect_pixel(px, 16, 3, 12, 204, 102, 51, 255, "untouched clear")
+  const r1 = s.pixel(px, 16, 12, 12)
+  const r2 = s.pixel(px, 16, 8, 8)
+  test.assert(r1 > 200 and r2 < 80, "the gradient fan is bright at its center (" .. r1 .. ") and dark at its rim (" .. r2 .. ")")
+  test.assert(lit == 12, "a 4-point fan is 4 triangles")
+end
+
+function test_quad_indices(_: test.Context)
+  const idx = batch.quad_indices(3)
+  test.assert(idx.count == 18, "6 indices per quad")
+  const want: {integer} = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11 }
+  for i = 1, #want do test.assert(idx:get(i - 1) == want[i], "index " .. (i - 1) .. " is " .. idx:get(i - 1)) end
+  s.expect("gpu.range", function () batch.quad_indices(0) end, "no quads")
+  -- Written once, drawn with any prefix over vertices of the caller's own (here LAYOUT's).
+  local _, dev = s.fresh()
+  const pipeline = batch.pipeline(dev, gpu.BLEND_OPAQUE, false)
+  const target = s.plain_target(dev, 8, 4)
+  const verts = gpu.floats(3 * 4 * batch.FLOATS_PER_VERTEX)
+  for q = 0, 2 do
+    const x0, x1 = q * 2.0, q * 2.0 + 2.0
+    const corners: {float} = { x0, 0.0, x1, 0.0, x1, 4.0, x0, 4.0 }
+    for c = 0, 3 do
+      const at = (q * 4 + c) * batch.FLOATS_PER_VERTEX
+      verts:set4(at, corners[c * 2 + 1], corners[c * 2 + 2], 0.0, 0.0)
+      verts:set4(at + 4, 0.0, 1.0, 0.0, 1.0)
+    end
+  end
+  const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, verts.count * 4)
+  vbuf:write_floats(0, verts)
+  const ibuf = dev:create_buffer(gpu.BUFFER_INDEX, idx.count * 4)
+  ibuf:write_indices(0, idx)
+  const ubuf = dev:create_buffer(gpu.BUFFER_UNIFORM, 64)
+  const m = view(8, 4)
+  const v = gpu.floats(16)
+  v:set4(0, m.m0, m.m1, m.m2, m.m3)
+  v:set4(4, m.m4, m.m5, m.m6, m.m7)
+  v:set4(8, m.m8, m.m9, m.m10, m.m11)
+  v:set4(12, m.m12, m.m13, m.m14, m.m15)
+  ubuf:write_floats(0, v)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_vertices(vbuf)
+    p:set_indices(ibuf)
+    p:set_uniforms(0, ubuf)
+    p:draw_indexed(0, 2 * 6)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 1, 1, 0, 255, 0, 255, "quad 0")
+  s.expect_pixel(px, 8, 3, 2, 0, 255, 0, 255, "quad 1")
+  s.expect_pixel(px, 8, 5, 2, 0, 0, 0, 255, "quad 2 is past the prefix drawn")
+end
+
+function test_buffers_are_reused(_: test.Context)
+  local _, dev = s.fresh()
+  const pipeline = batch.pipeline(dev, nil, false)
+  const target = s.plain_target(dev, 4, 4)
+  const b = batch.new(8)
+  defer b:close()
+  const frame = function (quads: integer)
+    b:clear()
+    for _ = 1, quads do b:quad(0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0) end
+    b:upload(dev, view(4, 4))
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      b:draw(p)
+    end)
+  end
+  frame(2)
+  const made = host.count("glGenBuffers")
+  for _ = 1, 5 do frame(2) end
+  frame(1)
+  test.assert(host.count("glGenBuffers") == made, "steady frames make no buffers")
+  frame(40)
+  const grown = host.count("glGenBuffers")
+  test.assert(grown == made + 2, "outgrowing the buffers makes a vertex and an index buffer once (" .. (grown - made) .. ")")
+  frame(40)
+  frame(3)
+  test.assert(host.count("glGenBuffers") == grown, "after growing, frames reuse the larger buffers")
+  s.expect_pixel(dev:read_pixels(target), 4, 2, 2, 0, 255, 0, 255, "the last frame's quad")
+  -- A new device (a restored context): the batch moves to it.
+  local _, dev2 = s.fresh()
+  const pipeline2 = batch.pipeline(dev2, nil, false)
+  const target2 = s.plain_target(dev2, 4, 4)
+  b:upload(dev2, view(4, 4))
+  dev2:pass(target2, function (p)
+    p:set_pipeline(pipeline2)
+    b:draw(p)
+  end)
+  s.expect_pixel(dev2:read_pixels(target2), 4, 1, 1, 0, 255, 0, 255, "drawn on the new device")
+end

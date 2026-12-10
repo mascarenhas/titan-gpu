@@ -1,0 +1,106 @@
+-- gpu.uniform_block: std140 offsets, the GLSL declaration, typed staging, and a round trip
+-- through a real shader (the pipeline checks the block's size against the linked program).
+local gpu = import "gpu"
+local gmath = import "gpu.math"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+local function frame_block(): gpu.UniformLayout
+  return gpu.uniform_block("Frame", {
+    gpu.field("view_proj", gpu.UNIFORM_MAT4),
+    gpu.field("light_dir", gpu.UNIFORM_VEC3),
+    gpu.field("ambient", gpu.UNIFORM_FLOAT),
+    gpu.field("cam_right", gpu.UNIFORM_VEC4),
+    gpu.field("offset", gpu.UNIFORM_VEC2),
+    gpu.field("extra", gpu.UNIFORM_FLOAT),
+    gpu.field("palette", gpu.UNIFORM_VEC4, 2),
+    gpu.field("xforms", gpu.UNIFORM_MAT4, 2),
+  })
+end
+
+function test_std140_offsets(_: test.Context)
+  const f = frame_block()
+  -- Design R2 §5.7's worked block, then a vec2 + float pair and two arrays.
+  test.assert(f:offset("view_proj") == 0 and f:offset("light_dir") == 64 and f:offset("ambient") == 76
+    and f:offset("cam_right") == 80, "mat4, vec3 + float in its padding, vec4")
+  test.assert(f:offset("offset") == 96 and f:offset("extra") == 104, "vec2 aligned to 8, float after it")
+  test.assert(f:offset("palette") == 112 and f:offset("palette", 1) == 128, "vec4 array: aligned to 16, stride 16")
+  test.assert(f:offset("xforms") == 144 and f:offset("xforms", 1) == 208, "mat4 array: stride 64")
+  test.assert(f.byte_size == 272 and f.block.byte_size == 272 and f.block.name == "Frame", "block size")
+  const small = gpu.uniform_block("Small", { gpu.field("a", gpu.UNIFORM_FLOAT), gpu.field("b", gpu.UNIFORM_VEC3) })
+  test.assert(small:offset("b") == 16 and small.byte_size == 32, "a vec3 after a float starts at 16; size rounds to 16")
+  const tail = gpu.uniform_block("Tail", { gpu.field("v", gpu.UNIFORM_VEC2), gpu.field("w", gpu.UNIFORM_FLOAT) })
+  test.assert(tail.byte_size == 16, "a 12-byte block rounds up to 16")
+  test.assert(strings.find(f.glsl, "layout(std140) uniform Frame {\n  mat4 view_proj;\n  vec3 light_dir;\n", 1, true) ~= nil
+    and strings.find(f.glsl, "  vec4 palette[2];\n  mat4 xforms[2];\n};\n", 1, true) ~= nil, "GLSL declaration:\n" .. f.glsl)
+end
+
+function test_rejections(_: test.Context)
+  s.expect("gpu.unsupported", function () gpu.field("weights", gpu.UNIFORM_FLOAT, 4) end, "an array of floats")
+  s.expect("gpu.range", function () gpu.field("gl_Pos", gpu.UNIFORM_VEC4) end, "a reserved name")
+  s.expect("gpu.range", function () gpu.field("two words", gpu.UNIFORM_VEC4) end, "not an identifier")
+  s.expect("gpu.kind", function () gpu.field("x", 9) end, "unknown type")
+  s.expect("gpu.range", function () gpu.uniform_block("B", { gpu.field("a", gpu.UNIFORM_VEC4),
+                                                            gpu.field("a", gpu.UNIFORM_FLOAT) }) end, "duplicate member")
+  s.expect("gpu.range", function () gpu.uniform_block("Big", { gpu.field("m", gpu.UNIFORM_MAT4, 257) }) end,
+           "over 16384 bytes")
+  s.expect("gpu.range", function () gpu.uniform_block("Empty", {}) end, "no members")
+  const f = frame_block()
+  const data = f:floats()
+  test.assert(data.count == 68, "staging holds the block")
+  s.expect("gpu.kind", function () f:set_vec4(data, "light_dir", 1.0, 2.0, 3.0, 4.0) end, "wrong member type")
+  s.expect("gpu.range", function () f:set_vec4(data, "palette", 1.0, 2.0, 3.0, 4.0, 2) end, "array element out of range")
+  s.expect("gpu.range", function () f:set_float(data, "ambient", 1.0, 1) end, "element of a plain member")
+  s.expect("gpu.range", function () f:set_float(data, "nothing", 1.0) end, "unknown member")
+  s.expect("gpu.range", function () f:set_float(gpu.floats(4), "ambient", 1.0) end, "staging too small")
+end
+
+local const PROBE_FS: string = [[
+out vec4 o;
+void main() {
+  int x = int(gl_FragCoord.x);
+  if (x == 0) o = view_proj[1];
+  else if (x == 1) o = vec4(light_dir, ambient);
+  else if (x == 2) o = cam_right;
+  else if (x == 3) o = vec4(offset, extra, 1.0);
+  else if (x == 4) o = palette[1];
+  else if (x == 5) o = xforms[1][3];
+  else if (x == 6) o = palette[0];
+  else o = xforms[0][0];
+}
+]]
+
+function test_round_trip_through_a_shader(_: test.Context)
+  local _, dev = s.fresh()
+  const f = frame_block()
+  const shader = dev:create_shader(s.FULLSCREEN_VS, f.glsl .. PROBE_FS)
+  -- The pipeline compares the declared size with UNIFORM_BLOCK_DATA_SIZE of the linked program.
+  const pipeline = dev:create_pipeline { shader = shader, uniform_blocks = { f.block } }
+  const data = f:floats()
+  const vals: {float} = {}
+  for i = 1, 16 do vals[i] = (i - 1) / 16.0 end
+  f:set_mat4(data, "view_proj", gmath.from_array(vals))
+  f:set_vec3(data, "light_dir", 0.25, 0.5, 0.75)
+  f:set_float(data, "ambient", 1.0)
+  f:set_vec4(data, "cam_right", 0.1, 0.2, 0.3, 0.4)
+  f:set_vec2(data, "offset", 0.6, 0.7)
+  f:set_float(data, "extra", 0.8)
+  f:set_vec4(data, "palette", 0.9, 0.05, 0.5, 1.0, 1)
+  f:set_vec4(data, "palette", 0.2, 0.3, 0.4, 0.5, 0)
+  f:set_mat4(data, "xforms", gmath.translate(0.2, 0.4, 0.6), 1)
+  f:set_mat4(data, "xforms", gmath.scale(0.3, 0.0, 0.0), 0)
+  const ubo = dev:create_buffer(gpu.BUFFER_UNIFORM, f.byte_size)
+  ubo:write_floats(0, data)
+  const target = s.plain_target(dev, 8, 1)
+  s.fill(dev, target, pipeline, ubo)
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 0, 0, 64, 80, 96, 112, "mat4 column 1 (column-major)")
+  s.expect_pixel(px, 8, 1, 0, 64, 128, 191, 255, "vec3 + float in its padding")
+  s.expect_pixel(px, 8, 2, 0, 26, 51, 77, 102, "vec4 after them")
+  s.expect_pixel(px, 8, 3, 0, 153, 179, 204, 255, "vec2 + float")
+  s.expect_pixel(px, 8, 4, 0, 230, 13, 128, 255, "vec4 array element 1")
+  s.expect_pixel(px, 8, 5, 0, 51, 102, 153, 255, "mat4 array element 1, translation column")
+  s.expect_pixel(px, 8, 6, 0, 51, 77, 102, 128, "vec4 array element 0")
+  s.expect_pixel(px, 8, 7, 0, 77, 0, 0, 0, "mat4 array element 0, column 0")
+end

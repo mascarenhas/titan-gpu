@@ -1,0 +1,134 @@
+-- gpu.math: matrices in OpenGL's conventions (column-major, clip z in [-1, 1]) and the 2:1
+-- isometric projection. Pure: no GL context.
+local gmath = import "gpu.math"
+local math = import "math"
+local strings = import "string"
+local test = import "test"
+
+local function close_to(a: float, b: float, eps: float?): boolean
+  return math.abs(a - b) <= (eps or 1e-5)
+end
+
+local function expect_vec3(v: gmath.Vec3, x: float, y: float, z: float, what: string)
+  test.assert(close_to(v.x, x) and close_to(v.y, y) and close_to(v.z, z),
+    strings.format("%s: (%g, %g, %g), expected (%g, %g, %g)", what, v.x, v.y, v.z, x, y, z))
+end
+
+local function expect_mat(m: gmath.Mat4, want: const? {float}, what: string)
+  const got = m:to_array()
+  for i = 1, 16 do
+    test.assert(close_to(got[i], want[i], 1e-4), strings.format("%s: m%d is %g, expected %g", what, i - 1, got[i], want[i]))
+  end
+end
+
+local function sample(): gmath.Mat4
+  -- An invertible affine transform with rotation, scale and translation.
+  return gmath.mul(gmath.translate(1.0, -2.0, 3.0), gmath.mul(gmath.rotate(0.7, gmath.vec3(1.0, 2.0, 0.5)),
+                   gmath.scale(2.0, 0.5, 1.5)))
+end
+
+function test_storage_and_multiply(_: test.Context)
+  const m = gmath.from_array({ 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0 })
+  test.assert(m.m4 == 4.0 and m:get(1, 0) == 1.0 and m:get(0, 1) == 4.0 and m:get(3, 3) == 15.0,
+    "column-major: element (row r, column c) is m<4c + r>")
+  expect_mat(gmath.mul(gmath.identity(), m), m:to_array(), "I * m")
+  expect_mat(gmath.mul(m, gmath.identity()), m:to_array(), "m * I")
+  expect_mat(gmath.transpose(gmath.transpose(m)), m:to_array(), "transpose twice")
+  -- b applies first: translate after scale moves the scaled point.
+  const p = gmath.transform_point(gmath.mul(gmath.translate(10.0, 0.0, 0.0), gmath.scale(2.0, 2.0, 2.0)),
+                                  gmath.vec3(1.0, 1.0, 1.0))
+  expect_vec3(p, 12.0, 2.0, 2.0, "translate * scale applies the scale first")
+  const t = gmath.translate(1.0, 2.0, 3.0)
+  test.assert(t.m12 == 1.0 and t.m13 == 2.0 and t.m14 == 3.0, "a translation lives in m12, m13, m14")
+  expect_vec3(gmath.transform_vector(t, gmath.vec3(1.0, 0.0, 0.0)), 1.0, 0.0, 0.0, "directions ignore translation")
+  local caught = false
+  do gmath.from_array({ 1.0, 2.0 }) catch caught = true end
+  test.assert(caught, "from_array needs 16 floats")
+end
+
+function test_rotations_are_right_handed(_: test.Context)
+  const q = math.pi / 2.0
+  expect_vec3(gmath.transform_point(gmath.rotate_z(q), gmath.vec3(1.0, 0.0, 0.0)), 0.0, 1.0, 0.0, "rotate_z: x -> y")
+  expect_vec3(gmath.transform_point(gmath.rotate_x(q), gmath.vec3(0.0, 1.0, 0.0)), 0.0, 0.0, 1.0, "rotate_x: y -> z")
+  expect_vec3(gmath.transform_point(gmath.rotate_y(q), gmath.vec3(0.0, 0.0, 1.0)), 1.0, 0.0, 0.0, "rotate_y: z -> x")
+  expect_mat(gmath.rotate(0.3, gmath.vec3(0.0, 0.0, 5.0)), gmath.rotate_z(0.3):to_array(),
+             "rotate about +z equals rotate_z")
+  expect_mat(gmath.rotate(-1.1, gmath.vec3(0.0, 2.0, 0.0)), gmath.rotate_y(-1.1):to_array(),
+             "rotate about +y equals rotate_y")
+end
+
+function test_inverse(_: test.Context)
+  const m = sample()
+  const inv? = gmath.inverse(m)
+  test.assert(inv ~= nil, "an invertible matrix has an inverse")
+  if inv == nil then return end
+  expect_mat(gmath.mul(m, inv), gmath.identity():to_array(), "m * inverse(m)")
+  expect_mat(gmath.mul(inv, m), gmath.identity():to_array(), "inverse(m) * m")
+  const proj = gmath.perspective(1.0, 1.5, 0.1, 50.0)
+  const pinv? = gmath.inverse(proj)
+  test.assert(pinv ~= nil, "a perspective projection is invertible")
+  if pinv ~= nil then
+    -- Unprojecting a clip point lands on the frustum.
+    const p = gmath.transform_point(pinv, gmath.vec3(0.0, 0.0, -1.0))
+    expect_vec3(p, 0.0, 0.0, -0.1, "the near plane's center")
+  end
+  test.assert(gmath.inverse(gmath.scale(1.0, 0.0, 1.0)) == nil, "a singular matrix has no inverse")
+end
+
+function test_projections(_: test.Context)
+  const near, far = 0.5, 20.0
+  const proj = gmath.perspective(math.pi / 2.0, 2.0, near, far)
+  expect_vec3(gmath.transform_point(proj, gmath.vec3(0.0, 0.0, -near)), 0.0, 0.0, -1.0, "near maps to z = -1")
+  expect_vec3(gmath.transform_point(proj, gmath.vec3(0.0, 0.0, -far)), 0.0, 0.0, 1.0, "far maps to z = +1")
+  -- 90 degrees vertically at distance 1: y = 1 is the top edge; aspect 2: x = 2 is the right edge.
+  expect_vec3(gmath.transform_point(proj, gmath.vec3(2.0, 1.0, -1.0)), 1.0, 1.0,
+              gmath.transform_point(proj, gmath.vec3(0.0, 0.0, -1.0)).z, "the frustum's top-right edge")
+  -- The usual 2D convention: pixels with y down onto a 200 x 100 target.
+  const o = gmath.ortho(0.0, 200.0, 100.0, 0.0, -1.0, 1.0)
+  expect_vec3(gmath.transform_point(o, gmath.vec3(0.0, 0.0, 0.0)), -1.0, 1.0, 0.0, "pixel (0, 0) is the top-left")
+  expect_vec3(gmath.transform_point(o, gmath.vec3(200.0, 100.0, 0.0)), 1.0, -1.0, 0.0, "the bottom-right")
+  -- A camera at (0, 0, 5) looking at the origin: the origin is 5 in front (-z).
+  const view = gmath.look_at(gmath.vec3(0.0, 0.0, 5.0), gmath.vec3(0.0, 0.0, 0.0))
+  expect_vec3(gmath.transform_point(view, gmath.vec3(0.0, 0.0, 0.0)), 0.0, 0.0, -5.0, "look_at: target ahead on -z")
+  expect_vec3(gmath.transform_point(view, gmath.vec3(1.0, 2.0, 5.0)), 1.0, 2.0, 0.0, "look_at: x right, y up")
+  const side = gmath.look_at(gmath.vec3(3.0, 0.0, 0.0), gmath.vec3(0.0, 0.0, 0.0))
+  expect_vec3(gmath.transform_point(side, gmath.vec3(0.0, 0.0, -1.0)), 1.0, 0.0, -3.0, "look_at from +x: -z is right")
+  local caught = false
+  do gmath.look_at(gmath.vec3(0.0, 0.0, 0.0), gmath.vec3(0.0, 4.0, 0.0)) catch caught = true end
+  test.assert(caught, "looking along up raises")
+end
+
+function test_vectors(_: test.Context)
+  const a, b = gmath.vec3(1.0, 0.0, 0.0), gmath.vec3(0.0, 1.0, 0.0)
+  expect_vec3(a:cross(b), 0.0, 0.0, 1.0, "x cross y = z")
+  expect_vec3(gmath.vec3(3.0, 4.0, 0.0):normalize(), 0.6, 0.8, 0.0, "normalize")
+  expect_vec3(gmath.vec3(0.0, 0.0, 0.0):normalize(), 0.0, 0.0, 0.0, "the zero vector stays zero")
+  expect_vec3(a:lerp(b, 0.25), 0.75, 0.25, 0.0, "lerp")
+  test.assert(close_to(gmath.vec2(3.0, 4.0):length(), 5.0) and close_to(gmath.vec4(1.0, 1.0, 1.0, 1.0):length(), 2.0),
+    "lengths")
+  const h = gmath.transform(gmath.translate(1.0, 2.0, 3.0), gmath.vec4(1.0, 1.0, 1.0, 0.0))
+  test.assert(h.x == 1.0 and h.w == 0.0, "transform keeps w = 0 directions")
+end
+
+function test_isometric(_: test.Context)
+  const tw, th = 64.0, 32.0
+  const top = gmath.iso_project(0.0, 0.0, tw, th)
+  test.assert(top.x == 0.0 and top.y == 0.0, "tile (0, 0)'s top corner is the origin")
+  const right = gmath.iso_project(1.0, 0.0, tw, th)
+  test.assert(right.x == 32.0 and right.y == 16.0, "+x runs down-right by half a tile")
+  const left = gmath.iso_project(0.0, 1.0, tw, th)
+  test.assert(left.x == -32.0 and left.y == 16.0, "+y runs down-left")
+  const up = gmath.iso_project(2.0, 3.0, tw, th, 1.0)
+  test.assert(up.y == gmath.iso_project(2.0, 3.0, tw, th).y - th, "height lifts by one tile height")
+  const points: { {float} } = { { 0.0, 0.0 }, { 3.25, 1.5 }, { -2.0, 7.75 } }
+  for i = 1, #points do
+    const p = points[i]
+    const s = gmath.iso_project(p[1], p[2], tw, th)
+    const back = gmath.iso_unproject(s.x, s.y, tw, th)
+    test.assert(close_to(back.x, p[1]) and close_to(back.y, p[2]), "iso_unproject inverts iso_project")
+  end
+  -- The center of tile (2, 1)'s diamond is inside tile (2, 1).
+  const c = gmath.iso_project(2.5, 1.5, tw, th)
+  const tile = gmath.iso_unproject(c.x, c.y, tw, th)
+  test.assert(math.floor(tile.x) == 2.0 and math.floor(tile.y) == 1.0, "floor of the unprojection is the tile")
+end

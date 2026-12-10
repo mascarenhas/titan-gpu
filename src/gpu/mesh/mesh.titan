@@ -1,0 +1,327 @@
+--- Procedural meshes for `gpu`: spheres, ring discs, quads, boxes, grid planes, tori and cones
+-- as interleaved vertices plus 32-bit indices, ready for `Buffer:write_floats` /
+-- `Buffer:write_indices` (or `Mesh:upload`).
+--
+-- Every mesh uses `LAYOUT`: `a_position` (vec3), `a_normal` (vec3, unit, outward) and `a_uv`
+-- (vec2), 32 bytes per vertex. Triangles are counter-clockwise seen from outside (front faces
+-- under `gpu.CULL_BACK`). Texture coordinates put v = 0 at the top of the picture, so a
+-- texture uploaded top row first appears upright (gpu's row 0 is v = 0).
+-- @module gpu.mesh
+local gpu = import "gpu"
+local math = import "math"
+
+--- The vertex layout of every mesh: `a_position` (vec3), `a_normal` (vec3), `a_uv` (vec2).
+const LAYOUT: gpu.VertexLayout = gpu.vertex_layout({ gpu.attr("a_position", gpu.ATTR_FLOAT3),
+                                                     gpu.attr("a_normal", gpu.ATTR_FLOAT3),
+                                                     gpu.attr("a_uv", gpu.ATTR_FLOAT2) })
+
+--- Floats per vertex in `Mesh.vertices` (position, normal, uv).
+const FLOATS_PER_VERTEX: integer = 8
+
+--- Vertices and triangle indices of one mesh.
+record Mesh
+  --- `vertex_count * FLOATS_PER_VERTEX` floats laid out as `layout`.
+  const vertices: gpu.Floats
+  --- `index_count` indices, three per triangle.
+  const indices: gpu.Indices
+  --- `LAYOUT`.
+  const layout: gpu.VertexLayout
+  --- Number of vertices.
+  const vertex_count: integer
+  --- Number of indices.
+  const index_count: integer
+end
+
+--- A mesh in GPU buffers (`Mesh:upload`).
+record MeshBuffers
+  --- The vertices (`BUFFER_VERTEX`, laid out as `LAYOUT`).
+  const vertices: gpu.Buffer
+  --- The indices (`BUFFER_INDEX`).
+  const indices: gpu.Buffer
+  --- Number of indices.
+  const index_count: integer
+end
+
+--- Copies the mesh into two new buffers of `dev` (outside a pass).
+function Mesh:upload(dev: gpu.Device): MeshBuffers
+  const vb = dev:create_buffer(gpu.BUFFER_VERTEX, self.vertex_count * FLOATS_PER_VERTEX * 4)
+  local ok = false
+  defer if not ok then vb:close() end
+  vb:write_floats(0, self.vertices)
+  const ib = dev:create_buffer(gpu.BUFFER_INDEX, self.index_count * 4)
+  defer if not ok then ib:close() end
+  ib:write_indices(0, self.indices)
+  ok = true
+  return MeshBuffers { vertices = vb, indices = ib, index_count = self.index_count }
+end
+
+--- Binds the buffers and draws every triangle (inside a pass whose pipeline reads `LAYOUT`).
+-- @param instances Default 1.
+function MeshBuffers:draw(pass: gpu.Pass, instances: integer?)
+  pass:set_vertices(self.vertices)
+  pass:set_indices(self.indices)
+  pass:draw_indexed(0, self.index_count, instances)
+end
+
+--- Closes both buffers. Idempotent; never raises.
+function MeshBuffers:close()
+  self.vertices:close()
+  self.indices:close()
+end
+
+-- Building ----------------------------------------------------------------------------------------
+
+local record Builder
+  const vertices: gpu.Floats
+  const indices: gpu.Indices
+  vertex: integer
+  index: integer
+end
+
+local function builder(vertex_count: integer, index_count: integer): Builder
+  return Builder { vertices = gpu.floats(vertex_count * FLOATS_PER_VERTEX), indices = gpu.indices(index_count),
+                   vertex = 0, index = 0 }
+end
+
+local function Builder:put(px: float, py: float, pz: float, nx: float, ny: float, nz: float, u: float, v: float)
+  const at = self.vertex * FLOATS_PER_VERTEX
+  self.vertices:set4(at, px, py, pz, nx)
+  self.vertices:set4(at + 4, ny, nz, u, v)
+  self.vertex = self.vertex + 1
+end
+
+local function Builder:tri(a: integer, b: integer, c: integer)
+  self.indices:set3(self.index, a, b, c)
+  self.index = self.index + 3
+end
+
+local function Builder:finish(): Mesh
+  return Mesh { vertices = self.vertices, indices = self.indices, layout = LAYOUT, vertex_count = self.vertex,
+                index_count = self.index }
+end
+
+local function check_count(op: string, name: string, n: integer, least: integer)
+  if n < least or n > 4096 then raise op .. ": " .. name .. " must be " .. least .. " .. 4096" end
+end
+
+local function check_size(op: string, name: string, v: float)
+  if not (v > 0.0 and v < math.huge) then raise op .. ": " .. name .. " must be positive" end
+end
+
+--- A UV sphere centered at the origin, its poles on the y axis. u runs once around (from -x
+-- toward +z), v from the north pole (v = 0, +y) to the south pole; the seam repeats its
+-- vertices so the texture wraps exactly once (an equirectangular map uploaded top row first).
+-- @param segments Divisions around (default 32, at least 3).
+-- @param rings Divisions from pole to pole (default 16, at least 2).
+function uv_sphere(radius: float, segments: integer?, rings: integer?): Mesh
+  const seg = segments or 32
+  const rng = rings or 16
+  check_size("mesh.uv_sphere", "radius", radius)
+  check_count("mesh.uv_sphere", "segments", seg, 3)
+  check_count("mesh.uv_sphere", "rings", rng, 2)
+  const b = builder((rng + 1) * (seg + 1), seg * (rng - 1) * 6)
+  for i = 0, rng do
+    const v = i / rng
+    const theta = v * math.pi
+    const st, ct = math.sin(theta), math.cos(theta)
+    for j = 0, seg do
+      const u = j / seg
+      const phi = u * 2.0 * math.pi
+      const nx, ny, nz = -math.cos(phi) * st, ct, math.sin(phi) * st
+      b:put(nx * radius, ny * radius, nz * radius, nx, ny, nz, u, v)
+    end
+  end
+  const row = seg + 1
+  for i = 0, rng - 1 do
+    for j = 0, seg - 1 do
+      const a = i * row + j + 1
+      const bb = i * row + j
+      const c = (i + 1) * row + j
+      const d = (i + 1) * row + j + 1
+      if i ~= 0 then b:tri(a, bb, d) end
+      if i ~= rng - 1 then b:tri(bb, c, d) end
+    end
+  end
+  return b:finish()
+end
+
+--- A flat ring (annulus) in the xz plane around the origin, facing +y (draw it with
+-- `gpu.CULL_NONE` to see both sides). u runs across the ring, 0 on the inner edge and 1 on
+-- the outer one (a radial strip texture, as for planetary rings); v runs once around.
+-- @param segments Divisions around (default 64, at least 3).
+function ring_disc(inner: float, outer: float, segments: integer?): Mesh
+  const seg = segments or 64
+  if not (inner >= 0.0 and outer > inner and outer < math.huge) then
+    raise "mesh.ring_disc: needs 0 <= inner < outer"
+  end
+  check_count("mesh.ring_disc", "segments", seg, 3)
+  const b = builder((seg + 1) * 2, seg * 6)
+  for j = 0, seg do
+    const v = j / seg
+    const phi = v * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    b:put(c * inner, 0.0, s * inner, 0.0, 1.0, 0.0, 0.0, v)
+    b:put(c * outer, 0.0, s * outer, 0.0, 1.0, 0.0, 1.0, v)
+  end
+  for j = 0, seg - 1 do
+    const i0, o0, i1, o1 = 2 * j, 2 * j + 1, 2 * j + 2, 2 * j + 3
+    b:tri(i0, o0, o1)
+    b:tri(i0, o1, i1)
+  end
+  return b:finish()
+end
+
+-- One rectangle of `cols` x `rows` cells centered at (cx, cy, cz), spanning `right` (from u = 0
+-- to 1) and `up` (from v = 1 to 0), facing `right x up`.
+local function Builder:grid(cx: float, cy: float, cz: float, rx: float, ry: float, rz: float, ux: float, uy: float,
+                            uz: float, nx: float, ny: float, nz: float, cols: integer, rows: integer)
+  const first = self.vertex
+  for i = 0, rows do
+    const v = i / rows
+    for j = 0, cols do
+      const u = j / cols
+      const a, k = u * 2.0 - 1.0, 1.0 - v * 2.0
+      self:put(cx + rx * a + ux * k, cy + ry * a + uy * k, cz + rz * a + uz * k, nx, ny, nz, u, v)
+    end
+  end
+  const row = cols + 1
+  for i = 0, rows - 1 do
+    for j = 0, cols - 1 do
+      const tl = first + i * row + j
+      const bl = tl + row
+      self:tri(tl, bl, bl + 1)
+      self:tri(tl, bl + 1, tl + 1)
+    end
+  end
+end
+
+--- A rectangle in the xy plane centered at the origin, facing +z; (u, v) = (0, 0) at its
+-- top-left corner.
+-- @param width Default 1.
+-- @param height Default 1.
+function quad(width: float?, height: float?): Mesh
+  const w = width or 1.0
+  const h = height or 1.0
+  check_size("mesh.quad", "width", w)
+  check_size("mesh.quad", "height", h)
+  const b = builder(4, 6)
+  b:grid(0.0, 0.0, 0.0, w * 0.5, 0.0, 0.0, 0.0, h * 0.5, 0.0, 0.0, 0.0, 1.0, 1, 1)
+  return b:finish()
+end
+
+--- A box centered at the origin with flat faces (4 vertices of its own per face, each face
+-- textured with the whole (0, 0) .. (1, 1) square, upright when seen from outside; the top
+-- and bottom faces have -z and +z up).
+-- @param width Along x (default 1).
+-- @param height Along y (default 1).
+-- @param depth Along z (default 1).
+function box(width: float?, height: float?, depth: float?): Mesh
+  const hx = (width or 1.0) * 0.5
+  const hy = (height or 1.0) * 0.5
+  const hz = (depth or 1.0) * 0.5
+  check_size("mesh.box", "width", hx)
+  check_size("mesh.box", "height", hy)
+  check_size("mesh.box", "depth", hz)
+  const b = builder(24, 36)
+  b:grid(0.0, 0.0, hz, hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, 1.0, 1, 1)     -- +z
+  b:grid(0.0, 0.0, -hz, -hx, 0.0, 0.0, 0.0, hy, 0.0, 0.0, 0.0, -1.0, 1, 1)  -- -z
+  b:grid(hx, 0.0, 0.0, 0.0, 0.0, -hz, 0.0, hy, 0.0, 1.0, 0.0, 0.0, 1, 1)    -- +x
+  b:grid(-hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, hy, 0.0, -1.0, 0.0, 0.0, 1, 1)   -- -x
+  b:grid(0.0, hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, -hz, 0.0, 1.0, 0.0, 1, 1)    -- +y
+  b:grid(0.0, -hy, 0.0, hx, 0.0, 0.0, 0.0, 0.0, hz, 0.0, -1.0, 0.0, 1, 1)   -- -y
+  return b:finish()
+end
+
+--- A flat grid in the xz plane centered at the origin, facing +y, of `columns` x `rows`
+-- cells; (u, v) = (0, 0) at its (-x, -z) corner and (1, 1) at (+x, +z).
+-- @param width Along x (default 1).
+-- @param depth Along z (default 1).
+-- @param columns Cells along x (default 1).
+-- @param rows Cells along z (default 1).
+function grid_plane(width: float?, depth: float?, columns: integer?, rows: integer?): Mesh
+  const w = width or 1.0
+  const d = depth or 1.0
+  const cols = columns or 1
+  const rws = rows or 1
+  check_size("mesh.grid_plane", "width", w)
+  check_size("mesh.grid_plane", "depth", d)
+  check_count("mesh.grid_plane", "columns", cols, 1)
+  check_count("mesh.grid_plane", "rows", rws, 1)
+  const b = builder((cols + 1) * (rws + 1), cols * rws * 6)
+  b:grid(0.0, 0.0, 0.0, w * 0.5, 0.0, 0.0, 0.0, 0.0, -d * 0.5, 0.0, 1.0, 0.0, cols, rws)
+  return b:finish()
+end
+
+--- A torus around the y axis: a tube of radius `tube` whose center circle has radius
+-- `radius`. u runs around the y axis, v around the tube.
+-- @param segments Divisions around the y axis (default 48, at least 3).
+-- @param sides Divisions around the tube (default 16, at least 3).
+function torus(radius: float, tube: float, segments: integer?, sides: integer?): Mesh
+  const seg = segments or 48
+  const sds = sides or 16
+  check_size("mesh.torus", "radius", radius)
+  check_size("mesh.torus", "tube", tube)
+  check_count("mesh.torus", "segments", seg, 3)
+  check_count("mesh.torus", "sides", sds, 3)
+  const b = builder((seg + 1) * (sds + 1), seg * sds * 6)
+  for i = 0, seg do
+    const u = i / seg
+    const phi = u * 2.0 * math.pi
+    const cp, sp = math.cos(phi), -math.sin(phi)
+    for j = 0, sds do
+      const v = j / sds
+      const theta = v * 2.0 * math.pi
+      const ct, st = math.cos(theta), math.sin(theta)
+      const nx, ny, nz = cp * ct, st, sp * ct
+      b:put(cp * radius + nx * tube, ny * tube, sp * radius + nz * tube, nx, ny, nz, u, v)
+    end
+  end
+  const row = sds + 1
+  for i = 0, seg - 1 do
+    for j = 0, sds - 1 do
+      const a = i * row + j
+      const c = (i + 1) * row + j
+      b:tri(a, c, c + 1)
+      b:tri(a, c + 1, a + 1)
+    end
+  end
+  return b:finish()
+end
+
+--- A cone with its base (a disc of `radius`, facing -y) on the xz plane and its apex at
+-- (0, `height`, 0). The side's u runs around, v from the apex (0) to the base (1).
+-- @param segments Divisions around (default 32, at least 3).
+function cone(radius: float, height: float, segments: integer?): Mesh
+  const seg = segments or 32
+  check_size("mesh.cone", "radius", radius)
+  check_size("mesh.cone", "height", height)
+  check_count("mesh.cone", "segments", seg, 3)
+  const b = builder((seg + 1) * 2 + seg + 1, seg * 6)
+  const slant = math.sqrt(radius * radius + height * height)
+  const ny = radius / slant
+  const nr = height / slant
+  -- Side: one apex vertex per segment (its normal halfway around), then the base ring.
+  for j = 0, seg do
+    const u = j / seg
+    const mid = (j + 0.5) / seg * 2.0 * math.pi
+    b:put(0.0, height, 0.0, math.cos(mid) * nr, ny, -math.sin(mid) * nr, u, 0.0)
+  end
+  for j = 0, seg do
+    const u = j / seg
+    const phi = u * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    b:put(c * radius, 0.0, s * radius, c * nr, ny, s * nr, u, 1.0)
+  end
+  const ring = seg + 1
+  for j = 0, seg - 1 do b:tri(j, ring + j, ring + j + 1) end
+  -- Base: a center and a ring facing -y.
+  const center = b.vertex
+  b:put(0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5)
+  for j = 0, seg - 1 do
+    const phi = j / seg * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    b:put(c * radius, 0.0, s * radius, 0.0, -1.0, 0.0, 0.5 + c * 0.5, 0.5 + s * 0.5)
+  end
+  for j = 0, seg - 1 do b:tri(center, center + 1 + (j + 1) % seg, center + 1 + j) end
+  return b:finish()
+end

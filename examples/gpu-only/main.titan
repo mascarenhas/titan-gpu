@@ -1,0 +1,37 @@
+--- A program that uses `gpu` without titan-cui: it imports `gpu`, `gpu.math`, `gpu.mesh` and
+-- `gpu.batch` only, so it builds and runs with just the `gpu` provider on its path (the
+-- provider's `gpu.cui` module is never loaded). Without a GL context it exercises what needs
+-- none: meshes, std140 layouts, matrices and the batcher's CPU side; `host_context` shows how a
+-- host without CUI owns its context.
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local gmath = import "gpu.math"
+local mesh = import "gpu.mesh"
+local io = import "io"
+
+function main(args: {string}): integer
+  const sphere = mesh.uv_sphere(1.0, 16, 8)
+  const frame = gpu.uniform_block("Frame", { gpu.field("view_proj", gpu.UNIFORM_MAT4),
+                                            gpu.field("light_dir", gpu.UNIFORM_VEC3),
+                                            gpu.field("ambient", gpu.UNIFORM_FLOAT) })
+  const staging = frame:floats()
+  const view_proj = gmath.mul(gmath.perspective(0.8, 16.0 / 9.0, 0.1, 100.0),
+                              gmath.look_at(gmath.vec3(0.0, 2.0, 6.0), gmath.vec3(0.0, 0.0, 0.0)))
+  frame:set_mat4(staging, "view_proj", view_proj)
+  frame:set_vec3(staging, "light_dir", 0.0, -1.0, 0.0)
+  frame:set_float(staging, "ambient", 0.2)
+  const sprites = batch.new(8)
+  for i = 0, 9 do sprites:sprite(i * 10.0, 5.0, 8.0, 8.0, i * 0.1) end
+  const owner = gpu.host_context()
+  const epoch, ticket = owner:gl_acquire("gpu-only")
+  owner:gl_release(ticket)
+  owner:retire()
+  io.print("gpu-only: sphere " .. sphere.vertex_count .. " vertices / " .. sphere.index_count .. " indices; block "
+           .. frame.block.name .. " " .. frame.byte_size .. " bytes (ambient at " .. frame:offset("ambient")
+           .. "); batch " .. sprites:vertex_count() .. " vertices; host epoch " .. epoch .. " -> " .. owner:gl_epoch())
+  if sphere.index_count ~= 16 * 7 * 6 or frame.byte_size ~= 80 or frame:offset("ambient") ~= 76
+     or sprites:vertex_count() ~= 40 or owner:gl_epoch() ~= 0 then
+    return 1
+  end
+  return 0
+end

@@ -1,0 +1,22 @@
+-- Contributor of `gpu.cui` (browser): a device on the WebGL2 context of a Context's presenter,
+-- and an Image's texture lent to it. `cui.draw` hands both out typed `value` (borrowed
+-- `browser.BrowserHandle`s) so that it does not carry the browser module's interface.
+local browser = import "browser"
+
+-- The Context is the device's owner as it is (`gl_epoch`, `gl_acquire`, `gl_release`,
+-- `gl_owns_errors`). The context handle stays CUI's (never closed here).
+local function open_device(ui: cui.Context): gpu.Device
+  return gpu.open_webgl2(draw.gl_context(ui) as browser.BrowserHandle, ui)
+end
+
+-- The Image's texture as an opaque Texture of `dev`, and what ends the loan besides closing it:
+-- `draw.gl_texture` hands out a handle of its own per call, which `gpu` does not take over;
+-- closing it (never the WebGLTexture, which CUI deletes) ends the loan.
+local function lend(dev: gpu.Device, image: draw.Image): (gpu.Texture, function())
+  const handle = draw.gl_texture(image) as browser.BrowserHandle
+  local ok = false
+  defer if not ok then handle:close() end
+  const tex = gpu.borrow_texture(dev, handle, image.width, image.height)
+  ok = true
+  return tex, function () handle:close() end
+end

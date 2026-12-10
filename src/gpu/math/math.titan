@@ -1,0 +1,414 @@
+--- Vectors and 4 x 4 matrices for `gpu` scenes, in OpenGL's conventions: right-handed
+-- coordinates, column vectors, column-major storage, and clip space with y up and z in
+-- [-1, 1] (what `gpu` targets expect). Also the 2:1 isometric projection of tile maps.
+--
+-- Pure Titan with no GPU access: importing `gpu.math` alone grants nothing.
+--
+-- A `Mat4` stores element (row `r`, column `c`) in field `m<4c + r>`, so `m0 .. m15` are the
+-- 16 floats a GLSL `mat4` (and a std140 `mat4` member) reads in order; `m12`, `m13`, `m14`
+-- hold a transform's translation. `mul(a, b)` is `a * b`: `b` applies first.
+-- @module gpu.math
+local math = import "math"
+
+-- Vectors -----------------------------------------------------------------------------------------
+
+--- A 2D vector or point.
+record Vec2
+  const x: float
+  const y: float
+end
+
+--- A 2D vector.
+function vec2(x: float, y: float): Vec2
+  return Vec2 { x = x, y = y }
+end
+
+--- `self + o`.
+function Vec2:add(o: Vec2): Vec2
+  return Vec2 { x = self.x + o.x, y = self.y + o.y }
+end
+
+--- `self - o`.
+function Vec2:sub(o: Vec2): Vec2
+  return Vec2 { x = self.x - o.x, y = self.y - o.y }
+end
+
+--- `self * k`.
+function Vec2:scale(k: float): Vec2
+  return Vec2 { x = self.x * k, y = self.y * k }
+end
+
+--- Dot product.
+function Vec2:dot(o: Vec2): float
+  return self.x * o.x + self.y * o.y
+end
+
+--- Length.
+function Vec2:length(): float
+  return math.sqrt(self.x * self.x + self.y * self.y)
+end
+
+--- The vector scaled to length 1 (the zero vector stays zero).
+function Vec2:normalize(): Vec2
+  const l = self:length()
+  if l == 0.0 then return self end
+  return Vec2 { x = self.x / l, y = self.y / l }
+end
+
+--- `self + (o - self) * t`.
+function Vec2:lerp(o: Vec2, t: float): Vec2
+  return Vec2 { x = self.x + (o.x - self.x) * t, y = self.y + (o.y - self.y) * t }
+end
+
+--- A 3D vector or point.
+record Vec3
+  const x: float
+  const y: float
+  const z: float
+end
+
+--- A 3D vector.
+function vec3(x: float, y: float, z: float): Vec3
+  return Vec3 { x = x, y = y, z = z }
+end
+
+--- `self + o`.
+function Vec3:add(o: Vec3): Vec3
+  return Vec3 { x = self.x + o.x, y = self.y + o.y, z = self.z + o.z }
+end
+
+--- `self - o`.
+function Vec3:sub(o: Vec3): Vec3
+  return Vec3 { x = self.x - o.x, y = self.y - o.y, z = self.z - o.z }
+end
+
+--- `self * k`.
+function Vec3:scale(k: float): Vec3
+  return Vec3 { x = self.x * k, y = self.y * k, z = self.z * k }
+end
+
+--- Dot product.
+function Vec3:dot(o: Vec3): float
+  return self.x * o.x + self.y * o.y + self.z * o.z
+end
+
+--- Cross product `self x o` (right-handed).
+function Vec3:cross(o: Vec3): Vec3
+  return Vec3 { x = self.y * o.z - self.z * o.y, y = self.z * o.x - self.x * o.z, z = self.x * o.y - self.y * o.x }
+end
+
+--- Length.
+function Vec3:length(): float
+  return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+end
+
+--- The vector scaled to length 1 (the zero vector stays zero).
+function Vec3:normalize(): Vec3
+  const l = self:length()
+  if l == 0.0 then return self end
+  return Vec3 { x = self.x / l, y = self.y / l, z = self.z / l }
+end
+
+--- `self + (o - self) * t`.
+function Vec3:lerp(o: Vec3, t: float): Vec3
+  return Vec3 { x = self.x + (o.x - self.x) * t, y = self.y + (o.y - self.y) * t, z = self.z + (o.z - self.z) * t }
+end
+
+--- A 4D vector (homogeneous point or color).
+record Vec4
+  const x: float
+  const y: float
+  const z: float
+  const w: float
+end
+
+--- A 4D vector.
+function vec4(x: float, y: float, z: float, w: float): Vec4
+  return Vec4 { x = x, y = y, z = z, w = w }
+end
+
+--- `self + o`.
+function Vec4:add(o: Vec4): Vec4
+  return Vec4 { x = self.x + o.x, y = self.y + o.y, z = self.z + o.z, w = self.w + o.w }
+end
+
+--- `self - o`.
+function Vec4:sub(o: Vec4): Vec4
+  return Vec4 { x = self.x - o.x, y = self.y - o.y, z = self.z - o.z, w = self.w - o.w }
+end
+
+--- `self * k`.
+function Vec4:scale(k: float): Vec4
+  return Vec4 { x = self.x * k, y = self.y * k, z = self.z * k, w = self.w * k }
+end
+
+--- Dot product.
+function Vec4:dot(o: Vec4): float
+  return self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
+end
+
+--- Length.
+function Vec4:length(): float
+  return math.sqrt(self:dot(self))
+end
+
+-- Matrices ----------------------------------------------------------------------------------------
+
+--- A 4 x 4 matrix, column-major: element (row r, column c) is `m<4c + r>`.
+record Mat4
+  const m0: float
+  const m1: float
+  const m2: float
+  const m3: float
+  const m4: float
+  const m5: float
+  const m6: float
+  const m7: float
+  const m8: float
+  const m9: float
+  const m10: float
+  const m11: float
+  const m12: float
+  const m13: float
+  const m14: float
+  const m15: float
+end
+
+local function columns(c0r0: float, c0r1: float, c0r2: float, c0r3: float, c1r0: float, c1r1: float, c1r2: float,
+                       c1r3: float, c2r0: float, c2r1: float, c2r2: float, c2r3: float, c3r0: float, c3r1: float,
+                       c3r2: float, c3r3: float): Mat4
+  return Mat4 { m0 = c0r0, m1 = c0r1, m2 = c0r2, m3 = c0r3, m4 = c1r0, m5 = c1r1, m6 = c1r2, m7 = c1r3,
+                m8 = c2r0, m9 = c2r1, m10 = c2r2, m11 = c2r3, m12 = c3r0, m13 = c3r1, m14 = c3r2, m15 = c3r3 }
+end
+
+--- The identity.
+function identity(): Mat4
+  return columns(1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0)
+end
+
+--- A matrix from 16 floats in column-major order (a GLSL `mat4`'s order). Raises when
+-- `values` does not hold exactly 16.
+function from_array(values: const? {float}): Mat4
+  if #values ~= 16 then raise "gpu.math.from_array: a matrix has 16 floats, got " .. #values end
+  return columns(values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8],
+                 values[9], values[10], values[11], values[12], values[13], values[14], values[15], values[16])
+end
+
+--- The 16 floats in column-major order (what `gpu.Floats:set_mat4` takes).
+function Mat4:to_array(): {float}
+  return { self.m0, self.m1, self.m2, self.m3, self.m4, self.m5, self.m6, self.m7,
+           self.m8, self.m9, self.m10, self.m11, self.m12, self.m13, self.m14, self.m15 }
+end
+
+--- Element (`row`, `col`), both 0-based.
+function Mat4:get(row: integer, col: integer): float
+  if row < 0 or row > 3 or col < 0 or col > 3 then raise "gpu.math.Mat4:get: rows and columns are 0 .. 3" end
+  const i = col * 4 + row
+  if i < 8 then
+    if i < 4 then
+      if i == 0 then return self.m0 elseif i == 1 then return self.m1 elseif i == 2 then return self.m2 end
+      return self.m3
+    end
+    if i == 4 then return self.m4 elseif i == 5 then return self.m5 elseif i == 6 then return self.m6 end
+    return self.m7
+  end
+  if i < 12 then
+    if i == 8 then return self.m8 elseif i == 9 then return self.m9 elseif i == 10 then return self.m10 end
+    return self.m11
+  end
+  if i == 12 then return self.m12 elseif i == 13 then return self.m13 elseif i == 14 then return self.m14 end
+  return self.m15
+end
+
+--- `a * b`: the transform that applies `b`, then `a`.
+function mul(a: Mat4, b: Mat4): Mat4
+  return Mat4 {
+    m0 = a.m0 * b.m0 + a.m4 * b.m1 + a.m8 * b.m2 + a.m12 * b.m3,
+    m1 = a.m1 * b.m0 + a.m5 * b.m1 + a.m9 * b.m2 + a.m13 * b.m3,
+    m2 = a.m2 * b.m0 + a.m6 * b.m1 + a.m10 * b.m2 + a.m14 * b.m3,
+    m3 = a.m3 * b.m0 + a.m7 * b.m1 + a.m11 * b.m2 + a.m15 * b.m3,
+    m4 = a.m0 * b.m4 + a.m4 * b.m5 + a.m8 * b.m6 + a.m12 * b.m7,
+    m5 = a.m1 * b.m4 + a.m5 * b.m5 + a.m9 * b.m6 + a.m13 * b.m7,
+    m6 = a.m2 * b.m4 + a.m6 * b.m5 + a.m10 * b.m6 + a.m14 * b.m7,
+    m7 = a.m3 * b.m4 + a.m7 * b.m5 + a.m11 * b.m6 + a.m15 * b.m7,
+    m8 = a.m0 * b.m8 + a.m4 * b.m9 + a.m8 * b.m10 + a.m12 * b.m11,
+    m9 = a.m1 * b.m8 + a.m5 * b.m9 + a.m9 * b.m10 + a.m13 * b.m11,
+    m10 = a.m2 * b.m8 + a.m6 * b.m9 + a.m10 * b.m10 + a.m14 * b.m11,
+    m11 = a.m3 * b.m8 + a.m7 * b.m9 + a.m11 * b.m10 + a.m15 * b.m11,
+    m12 = a.m0 * b.m12 + a.m4 * b.m13 + a.m8 * b.m14 + a.m12 * b.m15,
+    m13 = a.m1 * b.m12 + a.m5 * b.m13 + a.m9 * b.m14 + a.m13 * b.m15,
+    m14 = a.m2 * b.m12 + a.m6 * b.m13 + a.m10 * b.m14 + a.m14 * b.m15,
+    m15 = a.m3 * b.m12 + a.m7 * b.m13 + a.m11 * b.m14 + a.m15 * b.m15,
+  }
+end
+
+--- `self * b` (see `mul`).
+function Mat4:mul(b: Mat4): Mat4
+  return mul(self, b)
+end
+
+--- The transpose.
+function transpose(m: Mat4): Mat4
+  return columns(m.m0, m.m4, m.m8, m.m12,  m.m1, m.m5, m.m9, m.m13,  m.m2, m.m6, m.m10, m.m14,
+                 m.m3, m.m7, m.m11, m.m15)
+end
+
+--- The inverse, or nil when `m` is singular.
+function inverse(m: Mat4): Mat4?
+  const a0, a1, a2, a3 = m.m0, m.m1, m.m2, m.m3
+  const a4, a5, a6, a7 = m.m4, m.m5, m.m6, m.m7
+  const a8, a9, a10, a11 = m.m8, m.m9, m.m10, m.m11
+  const a12, a13, a14, a15 = m.m12, m.m13, m.m14, m.m15
+  const i0 = a5 * a10 * a15 - a5 * a11 * a14 - a9 * a6 * a15 + a9 * a7 * a14 + a13 * a6 * a11 - a13 * a7 * a10
+  const i4 = -a4 * a10 * a15 + a4 * a11 * a14 + a8 * a6 * a15 - a8 * a7 * a14 - a12 * a6 * a11 + a12 * a7 * a10
+  const i8 = a4 * a9 * a15 - a4 * a11 * a13 - a8 * a5 * a15 + a8 * a7 * a13 + a12 * a5 * a11 - a12 * a7 * a9
+  const i12 = -a4 * a9 * a14 + a4 * a10 * a13 + a8 * a5 * a14 - a8 * a6 * a13 - a12 * a5 * a10 + a12 * a6 * a9
+  const det = a0 * i0 + a1 * i4 + a2 * i8 + a3 * i12
+  if det == 0.0 or det ~= det then return nil end
+  const i1 = -a1 * a10 * a15 + a1 * a11 * a14 + a9 * a2 * a15 - a9 * a3 * a14 - a13 * a2 * a11 + a13 * a3 * a10
+  const i5 = a0 * a10 * a15 - a0 * a11 * a14 - a8 * a2 * a15 + a8 * a3 * a14 + a12 * a2 * a11 - a12 * a3 * a10
+  const i9 = -a0 * a9 * a15 + a0 * a11 * a13 + a8 * a1 * a15 - a8 * a3 * a13 - a12 * a1 * a11 + a12 * a3 * a9
+  const i13 = a0 * a9 * a14 - a0 * a10 * a13 - a8 * a1 * a14 + a8 * a2 * a13 + a12 * a1 * a10 - a12 * a2 * a9
+  const i2 = a1 * a6 * a15 - a1 * a7 * a14 - a5 * a2 * a15 + a5 * a3 * a14 + a13 * a2 * a7 - a13 * a3 * a6
+  const i6 = -a0 * a6 * a15 + a0 * a7 * a14 + a4 * a2 * a15 - a4 * a3 * a14 - a12 * a2 * a7 + a12 * a3 * a6
+  const i10 = a0 * a5 * a15 - a0 * a7 * a13 - a4 * a1 * a15 + a4 * a3 * a13 + a12 * a1 * a7 - a12 * a3 * a5
+  const i14 = -a0 * a5 * a14 + a0 * a6 * a13 + a4 * a1 * a14 - a4 * a2 * a13 - a12 * a1 * a6 + a12 * a2 * a5
+  const i3 = -a1 * a6 * a11 + a1 * a7 * a10 + a5 * a2 * a11 - a5 * a3 * a10 - a9 * a2 * a7 + a9 * a3 * a6
+  const i7 = a0 * a6 * a11 - a0 * a7 * a10 - a4 * a2 * a11 + a4 * a3 * a10 + a8 * a2 * a7 - a8 * a3 * a6
+  const i11 = -a0 * a5 * a11 + a0 * a7 * a9 + a4 * a1 * a11 - a4 * a3 * a9 - a8 * a1 * a7 + a8 * a3 * a5
+  const i15 = a0 * a5 * a10 - a0 * a6 * a9 - a4 * a1 * a10 + a4 * a2 * a9 + a8 * a1 * a6 - a8 * a2 * a5
+  const k = 1.0 / det
+  return columns(i0 * k, i1 * k, i2 * k, i3 * k, i4 * k, i5 * k, i6 * k, i7 * k, i8 * k, i9 * k, i10 * k, i11 * k,
+                 i12 * k, i13 * k, i14 * k, i15 * k)
+end
+
+--- A translation by (x, y, z).
+function translate(x: float, y: float, z: float): Mat4
+  return columns(1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  x, y, z, 1.0)
+end
+
+--- A scaling by (x, y, z).
+function scale(x: float, y: float, z: float): Mat4
+  return columns(x, 0.0, 0.0, 0.0,  0.0, y, 0.0, 0.0,  0.0, 0.0, z, 0.0,  0.0, 0.0, 0.0, 1.0)
+end
+
+--- A rotation by `angle` radians about +x (counter-clockwise looking from +x toward the origin).
+function rotate_x(angle: float): Mat4
+  const c, s = math.cos(angle), math.sin(angle)
+  return columns(1.0, 0.0, 0.0, 0.0,  0.0, c, s, 0.0,  0.0, -s, c, 0.0,  0.0, 0.0, 0.0, 1.0)
+end
+
+--- A rotation by `angle` radians about +y.
+function rotate_y(angle: float): Mat4
+  const c, s = math.cos(angle), math.sin(angle)
+  return columns(c, 0.0, -s, 0.0,  0.0, 1.0, 0.0, 0.0,  s, 0.0, c, 0.0,  0.0, 0.0, 0.0, 1.0)
+end
+
+--- A rotation by `angle` radians about +z.
+function rotate_z(angle: float): Mat4
+  const c, s = math.cos(angle), math.sin(angle)
+  return columns(c, s, 0.0, 0.0,  -s, c, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0)
+end
+
+--- A rotation by `angle` radians about `axis` (normalized here; the zero axis gives the
+-- identity).
+function rotate(angle: float, axis: Vec3): Mat4
+  const n = axis:normalize()
+  if n.x == 0.0 and n.y == 0.0 and n.z == 0.0 then return identity() end
+  const c, s = math.cos(angle), math.sin(angle)
+  const t = 1.0 - c
+  const x, y, z = n.x, n.y, n.z
+  return columns(t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0.0,
+                 t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0.0,
+                 t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0.0,
+                 0.0, 0.0, 0.0, 1.0)
+end
+
+--- A perspective projection onto OpenGL clip space (z in [-1, 1]); the camera looks down -z.
+-- @param fovy Vertical field of view in radians (0 .. pi).
+-- @param aspect Width / height.
+-- @param near Distance to the near plane (> 0).
+-- @param far Distance to the far plane (> near).
+function perspective(fovy: float, aspect: float, near: float, far: float): Mat4
+  if not (fovy > 0.0 and fovy < math.pi and aspect > 0.0 and near > 0.0 and far > near) then
+    raise "gpu.math.perspective: needs 0 < fovy < pi, aspect > 0 and 0 < near < far"
+  end
+  const f = 1.0 / math.tan(fovy * 0.5)
+  return columns(f / aspect, 0.0, 0.0, 0.0,
+                 0.0, f, 0.0, 0.0,
+                 0.0, 0.0, (far + near) / (near - far), -1.0,
+                 0.0, 0.0, 2.0 * far * near / (near - far), 0.0)
+end
+
+--- An orthographic projection of the box `left .. right` x `bottom .. top` x `-near .. -far`
+-- onto OpenGL clip space. `ortho(0, w, h, 0, -1, 1)` maps pixel coordinates with y down (the
+-- usual 2D convention) onto a `w` x `h` target.
+function ortho(left: float, right: float, bottom: float, top: float, near: float, far: float): Mat4
+  if right == left or top == bottom or far == near then raise "gpu.math.ortho: the box has no volume" end
+  return columns(2.0 / (right - left), 0.0, 0.0, 0.0,
+                 0.0, 2.0 / (top - bottom), 0.0, 0.0,
+                 0.0, 0.0, -2.0 / (far - near), 0.0,
+                 -(right + left) / (right - left), -(top + bottom) / (top - bottom), -(far + near) / (far - near), 1.0)
+end
+
+--- The view matrix of a camera at `eye` looking at `target`.
+-- @param up The world's up direction (default +y); must not be parallel to the view direction.
+function look_at(eye: Vec3, target: Vec3, up: Vec3?): Mat4
+  const f = target:sub(eye):normalize()
+  const u0 = up or Vec3 { x = 0.0, y = 1.0, z = 0.0 }
+  const s = f:cross(u0):normalize()
+  if s.x == 0.0 and s.y == 0.0 and s.z == 0.0 then
+    raise "gpu.math.look_at: the camera looks along its up direction (or at itself)"
+  end
+  const u = s:cross(f)
+  return columns(s.x, u.x, -f.x, 0.0,
+                 s.y, u.y, -f.y, 0.0,
+                 s.z, u.z, -f.z, 0.0,
+                 -s:dot(eye), -u:dot(eye), f:dot(eye), 1.0)
+end
+
+--- `m * v`.
+function transform(m: Mat4, v: Vec4): Vec4
+  return Vec4 { x = m.m0 * v.x + m.m4 * v.y + m.m8 * v.z + m.m12 * v.w,
+                y = m.m1 * v.x + m.m5 * v.y + m.m9 * v.z + m.m13 * v.w,
+                z = m.m2 * v.x + m.m6 * v.y + m.m10 * v.z + m.m14 * v.w,
+                w = m.m3 * v.x + m.m7 * v.y + m.m11 * v.z + m.m15 * v.w }
+end
+
+--- The point `p` transformed by `m` (w = 1), divided by the resulting w (a projection's
+-- normalized device coordinates).
+function transform_point(m: Mat4, p: Vec3): Vec3
+  const x = m.m0 * p.x + m.m4 * p.y + m.m8 * p.z + m.m12
+  const y = m.m1 * p.x + m.m5 * p.y + m.m9 * p.z + m.m13
+  const z = m.m2 * p.x + m.m6 * p.y + m.m10 * p.z + m.m14
+  const w = m.m3 * p.x + m.m7 * p.y + m.m11 * p.z + m.m15
+  if w == 1.0 or w == 0.0 then return Vec3 { x = x, y = y, z = z } end
+  return Vec3 { x = x / w, y = y / w, z = z / w }
+end
+
+--- The direction `v` transformed by `m` (w = 0: no translation).
+function transform_vector(m: Mat4, v: Vec3): Vec3
+  return Vec3 { x = m.m0 * v.x + m.m4 * v.y + m.m8 * v.z,
+                y = m.m1 * v.x + m.m5 * v.y + m.m9 * v.z,
+                z = m.m2 * v.x + m.m6 * v.y + m.m10 * v.z }
+end
+
+-- Isometric ---------------------------------------------------------------------------------------
+
+--- The 2:1 isometric screen position of map point (`x`, `y`) (in tiles; integers are tile
+-- corners) at height `z` (in tile heights, default 0): `x` runs down-right and `y` down-left
+-- on screen, whose y axis points down (pixels, as with `ortho(0, w, h, 0, -1, 1)`).
+-- Tile (i, j)'s diamond has its top corner at `iso_project(i, j)`.
+-- @param tile_width Width of a tile's diamond on screen (pixels).
+-- @param tile_height Height of a tile's diamond on screen (`tile_width / 2` for 2:1).
+function iso_project(x: float, y: float, tile_width: float, tile_height: float, z: float?): Vec2
+  return Vec2 { x = (x - y) * tile_width * 0.5, y = (x + y) * tile_height * 0.5 - (z or 0.0) * tile_height }
+end
+
+--- The map point (at height 0) whose `iso_project` is screen point (`sx`, `sy`); `floor` of
+-- each coordinate is the tile under it.
+function iso_unproject(sx: float, sy: float, tile_width: float, tile_height: float): Vec2
+  const a = sx / (tile_width * 0.5)
+  const b = sy / (tile_height * 0.5)
+  return Vec2 { x = (b + a) * 0.5, y = (b - a) * 0.5 }
+end

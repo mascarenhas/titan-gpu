@@ -1,0 +1,140 @@
+-- gpu.mesh: vertex and index counts, outward counter-clockwise winding and unit normals of
+-- every builder, then meshes drawn with back-face culling and depth through a perspective
+-- camera (gpu.math) and a std140 block (gpu.uniform_block).
+local gpu = import "gpu"
+local gmath = import "gpu.math"
+local mesh = import "gpu.mesh"
+local math = import "math"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+local function position(m: mesh.Mesh, i: integer): gmath.Vec3
+  const at = i * mesh.FLOATS_PER_VERTEX
+  return gmath.vec3(m.vertices:get(at), m.vertices:get(at + 1), m.vertices:get(at + 2))
+end
+
+local function normal(m: mesh.Mesh, i: integer): gmath.Vec3
+  const at = i * mesh.FLOATS_PER_VERTEX + 3
+  return gmath.vec3(m.vertices:get(at), m.vertices:get(at + 1), m.vertices:get(at + 2))
+end
+
+-- Every non-degenerate triangle faces the way its vertices' normals point (counter-clockwise
+-- seen from outside), every normal has length 1, every UV is in [0, 1] and every index is a
+-- vertex.
+local function check_mesh(m: mesh.Mesh, name: string, vertices: integer, indices: integer)
+  test.assert(m.vertex_count == vertices and m.index_count == indices,
+    strings.format("%s: %d vertices and %d indices, expected %d and %d", name, m.vertex_count, m.index_count,
+                   vertices, indices))
+  test.assert(m.layout == mesh.LAYOUT and m.layout.stride == 32, name .. ": the shared 32-byte layout")
+  for i = 0, m.vertex_count - 1 do
+    const n = normal(m, i)
+    test.assert(math.abs(n:length() - 1.0) < 1e-4, name .. ": unit normals")
+    const at = i * mesh.FLOATS_PER_VERTEX + 6
+    const u, v = m.vertices:get(at), m.vertices:get(at + 1)
+    test.assert(u >= 0.0 and u <= 1.0 and v >= 0.0 and v <= 1.0, name .. ": UVs in [0, 1]")
+  end
+  local facing = 0
+  for t = 0, m.index_count // 3 - 1 do
+    const a, b, c = m.indices:get(3 * t), m.indices:get(3 * t + 1), m.indices:get(3 * t + 2)
+    test.assert(a < m.vertex_count and b < m.vertex_count and c < m.vertex_count, name .. ": indices are vertices")
+    const pa, pb, pc = position(m, a), position(m, b), position(m, c)
+    const geo = pb:sub(pa):cross(pc:sub(pa))
+    if geo:length() > 1e-9 then
+      const avg = normal(m, a):add(normal(m, b)):add(normal(m, c))
+      test.assert(geo:dot(avg) > 0.0, strings.format("%s: triangle %d winds against its normals", name, t))
+      facing = facing + 1
+    end
+  end
+  test.assert(facing > 0, name .. ": has triangles")
+end
+
+function test_builders(_: test.Context)
+  check_mesh(mesh.uv_sphere(2.0, 12, 6), "uv_sphere", 7 * 13, 12 * 5 * 6)
+  check_mesh(mesh.ring_disc(1.0, 2.0, 16), "ring_disc", 34, 96)
+  check_mesh(mesh.quad(2.0, 1.0), "quad", 4, 6)
+  check_mesh(mesh.box(1.0, 2.0, 3.0), "box", 24, 36)
+  check_mesh(mesh.grid_plane(4.0, 2.0, 4, 2), "grid_plane", 15, 48)
+  check_mesh(mesh.torus(2.0, 0.5, 12, 8), "torus", 13 * 9, 12 * 8 * 6)
+  check_mesh(mesh.cone(1.0, 2.0, 10), "cone", 33, 60)
+  -- Sphere positions lie on the sphere along their normals; the north pole is v = 0.
+  const sph = mesh.uv_sphere(3.0, 8, 4)
+  for i = 0, sph.vertex_count - 1 do
+    const p, n = position(sph, i), normal(sph, i)
+    test.assert(math.abs(p:length() - 3.0) < 1e-4 and p:scale(1.0 / 3.0):sub(n):length() < 1e-4,
+      "uv_sphere: positions are radius * normal")
+  end
+  test.assert(position(sph, 0).y > 2.99 and sph.vertices:get(7) == 0.0, "uv_sphere: v = 0 at the north pole")
+  -- The quad's (0, 0) is its top-left corner.
+  const q = mesh.quad(2.0, 2.0)
+  test.assert(position(q, 0).x == -1.0 and position(q, 0).y == 1.0 and q.vertices:get(6) == 0.0
+    and q.vertices:get(7) == 0.0, "quad: (u, v) = (0, 0) at the top-left")
+  local caught = false
+  do mesh.uv_sphere(1.0, 2) catch caught = true end
+  test.assert(caught, "a sphere needs 3 segments")
+end
+
+local const NORMAL_VS: string = [[
+in vec3 a_position;
+in vec3 a_normal;
+in vec2 a_uv;
+out vec3 v_normal;
+void main() {
+  v_normal = a_normal;
+  gl_Position = view_proj * vec4(a_position, 1.0);
+}
+]]
+
+local const NORMAL_FS: string = [[
+in vec3 v_normal;
+out vec4 o;
+void main() { o = vec4(normalize(v_normal) * 0.5 + 0.5, 1.0); }
+]]
+
+-- Draws `m` (culling back faces, depth tested) seen from `eye` toward the origin into a 32 x 32
+-- target; returns its pixels.
+local function draw_mesh(dev: gpu.Device, m: mesh.Mesh, eye: gmath.Vec3): string
+  const frame = gpu.uniform_block("Camera", { gpu.field("view_proj", gpu.UNIFORM_MAT4) })
+  const shader = dev:create_shader(frame.glsl .. NORMAL_VS, NORMAL_FS)
+  const pipeline = dev:create_pipeline { shader = shader, vertices = mesh.LAYOUT, uniform_blocks = { frame.block },
+                                         depth_test = true, depth_write = true, cull = gpu.CULL_BACK }
+  const data = frame:floats()
+  frame:set_mat4(data, "view_proj", gmath.mul(gmath.perspective(0.9, 1.0, 0.1, 50.0),
+                                              gmath.look_at(eye, gmath.vec3(0.0, 0.0, 0.0))))
+  const ubo = dev:create_buffer(gpu.BUFFER_UNIFORM, frame.byte_size)
+  ubo:write_floats(0, data)
+  const buffers = m:upload(dev)
+  defer buffers:close()
+  const target = s.plain_target(dev, 32, 32, true)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, ubo)
+    buffers:draw(p)
+  end, gpu.rgba(0.0, 0.0, 0.0, 0.0), true)
+  return dev:read_pixels(target)
+end
+
+function test_meshes_draw_front_faces(_: test.Context)
+  local _, dev = s.fresh()
+  -- From +z, the center of a sphere and of a box faces the camera: normal (0, 0, 1).
+  const sphere = draw_mesh(dev, mesh.uv_sphere(1.0, 24, 12), gmath.vec3(0.0, 0.0, 4.0))
+  s.expect_pixel(sphere, 32, 16, 16, 128, 128, 255, 255, "sphere: the near side faces +z", 8)
+  s.expect_pixel(sphere, 32, 0, 0, 0, 0, 0, 0, "sphere: background around it")
+  -- The sphere's top shows its upper half (normal y > 0) near the top of the picture.
+  const _, g = s.pixel(sphere, 32, 16, 10)
+  test.assert(g > 150, "sphere: +y is up in the picture (green " .. g .. ")")
+  const cube = draw_mesh(dev, mesh.box(1.0, 1.0, 1.0), gmath.vec3(0.0, 0.0, 4.0))
+  s.expect_pixel(cube, 32, 16, 16, 128, 128, 255, 255, "box: the +z face", 2)
+  -- From above, the ring's +y face; from below it is culled.
+  const above = draw_mesh(dev, mesh.ring_disc(0.5, 1.5, 32), gmath.vec3(0.0, 4.0, 0.01))
+  s.expect_pixel(above, 32, 16, 6, 128, 255, 128, 255, "ring: the +y face from above", 2)
+  s.expect_pixel(above, 32, 16, 16, 0, 0, 0, 0, "ring: the hole")
+  const below = draw_mesh(dev, mesh.ring_disc(0.5, 1.5, 32), gmath.vec3(0.0, -4.0, 0.01))
+  s.expect_pixel(below, 32, 16, 6, 0, 0, 0, 0, "ring: culled from below")
+  const floor = draw_mesh(dev, mesh.grid_plane(4.0, 4.0, 3, 3), gmath.vec3(0.0, 4.0, 0.01))
+  s.expect_pixel(floor, 32, 16, 16, 128, 255, 128, 255, "grid_plane: faces +y")
+  const ring = draw_mesh(dev, mesh.torus(1.0, 0.3, 24, 12), gmath.vec3(0.0, 4.0, 0.01))
+  s.expect_pixel(ring, 32, 16, 16, 0, 0, 0, 0, "torus: the hole")
+  const _, tg, _, ta = s.pixel(ring, 32, 16, 7)
+  test.assert(tg > 225 and ta == 255, "torus: the top of the tube faces +y (green " .. tg .. ")")
+end

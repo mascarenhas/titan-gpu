@@ -24,6 +24,58 @@ const generated = [gpuWebgl, gpuCapture].map(m => m.createGenerated({}, { allowA
 const instance = create({ ...gpuWebgl.composeBindings(generated, myBindings), directBlobBorrow: true });
 ```
 
+## Modules
+
+| Module | What it is |
+| --- | --- |
+| `gpu` | the core API, plus `gpu.uniform_block(name, fields)`: std140 offsets, the GLSL `layout(std140)` declaration and typed staging into `gpu.Floats` |
+| `gpu.math` | `Vec2`/`Vec3`/`Mat4` (column-major, right-handed, OpenGL clip `z` in [-1, 1]): `perspective`, `ortho`, `look_at`, `translate`, `scale`, `rotate_x/y/z`, `mul`, `transform_point`, `inverse`, `iso_project`/`iso_unproject` |
+| `gpu.mesh` | procedural meshes `{ vertices, indices, layout }`: `uv_sphere`, `ring_disc`, `quad`, `box`, `grid_plane`, `torus`, `cone` |
+| `gpu.batch` | a dynamic 2D/isometric batcher: textured and tinted quads, rotated sprites, free quads, polygons and fans (lightmaps), drawn in index ranges; GPU buffers are made again only when outgrown. `quad_indices(n)` serves batchers with a vertex layout of their own |
+| `gpu.cui` | `gpu` inside titan-cui: `attach(ui)` gives a `Host` whose `device()` draws on the Context's own GPU context, and whose `viewport()` shows what a device renders in a CUI canvas with no pixel copy |
+
+The pure modules (`gpu.math`, `gpu.mesh`, `gpu.batch` on the CPU side) need no context. A
+program that does not import `gpu.cui` loads no CUI module and needs no `cui` provider
+(`make consumer` checks it, dynamic and `--static`). Vertex layouts are written with
+parentheses, `gpu.vertex_layout({ gpu.attr(...), ... })`: a bare `{ ... }` argument is a named
+call.
+
+### A viewport in a CUI app
+
+```lua
+local gcui = import "gpu.cui"
+
+const host = gcui.attach(window:ui())
+defer host:close()
+const view = host:viewport(true)          -- with depth + stencil
+defer view:close()
+window:run(function (ui: cui.Context)
+  if first_frame then view:focus(ui, "scene") end
+  const it = view:show(ui, "scene", function (target: gpu.Target)
+    const dev? = host:device()            -- the device the target belongs to
+    if dev == nil then return end
+    dev:pass(target, function (p: gpu.Pass) ... end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  end, scene_changed, nil, nil, true)     -- dirty, width, height, focusable
+  -- it.x/y/w/h (points), it.scale (pixels per point), hovered/pressed/clicked/released,
+  -- drag_dx/drag_dy, mouse_x/mouse_y, wheel_x/wheel_y, focused
+end)
+```
+
+`render` runs only when the picture must change (`dirty`), or once for a new or resized target
+even when paused; a collapsed canvas renders nothing and asks for no frames. Each target is an
+opaque Image CUI owns, staged completely before it replaces the current one.
+`Viewport:paint(d, x, y, w, h, u0, v0, u1, v1)` paints crops of the picture (top-left origin) in
+other canvases. `Host:device()` is nil while the Context draws without OpenGL (the software
+renderer). A quick click can report `pressed` and `clicked` in one frame: drive drags from
+`pressed`/`drag_dx`/`drag_dy`/`released`. Panels stacked over a viewport (`cui.STACK`) should
+be `height = cui.FIT`, or they cover the canvas and take its hover and presses.
+
+`examples/viewport-demo` docks the titan-cui issue #1 scene (`iso_room.titan`: a 2:1 isometric
+room corner with a door, a CPU visibility-polygon lightmap multiplied over the floor with hard
+shadow edges, and front wall tiles that fade in front of the player but keep casting shadows)
+next to an inspector. `viewport-demo --opengl` forces CUI's OpenGL renderer, which a software
+OpenGL such as Mesa's llvmpipe otherwise does not get.
+
 ## Building and testing
 
 Needs Titan 0.6.5 (`titanc` on `PATH`); the browser targets also need the Titan browser SDK,
@@ -41,7 +93,20 @@ make lint-browser            # strict lint for the browser target
 make browser-test            # the suites in headless Chromium (WebGL2 on SwiftShader)
 make gen                     # regenerate web/*.bindings.mjs from web/*.d.ts
 make gen-check               # fail when they are stale or disagree with the backend's calls
+make cui-test CUI=DIR        # gpu.cui + the issue #1 scene on a real App: Xvfb X11 and cage Wayland
+make examples CUI=DIR        # build/<platform>-<profile>/examples/{viewport-demo,gpu-only}
+make consumer                # examples/gpu-only against the provider alone, dynamic and --static
 ```
+
+`gpu.cui` imports `cui` (titan-cui 0.3.0 or later): either installed in the SDK tree, or a
+titan-cui provider directory named with `CUI=DIR` (`CUI_BROWSER=DIR` for the browser targets),
+for example `../titan-cui/build/linux-production`. The `cui-test` suites (`tests-cui/`) force
+CUI's OpenGL renderer and fail without OpenGL (`GPU_CUI_ALLOW_NO_GL=1` skips instead); they
+check the composite and its single V flip, crops at scale 1 and 1.5 (X11 `CUI_SCALE`; on
+Wayland the compositor's output scale through `wlr-randr`), ownership against CUI, two hosts,
+transactional leases, input, paused and collapsed canvases (no redraw loops), App close and
+reopen, and five pixel probes of the issue #1 scene in the target and on screen.
+`GPU_SHOTS=DIR` saves their screenshots.
 
 The suites run on a test-only GL host (`tests/gl_host`, never shipped) with one API on both
 targets: a counting loader, failure injection and baseline-state checks. Natively it is a
@@ -61,5 +126,11 @@ manifest gates. These run with no `gpu` grant, with only CUI's `cui-webgl.bindin
 | `src/gpu/*.native.titan`, `gl.h`, `gl.c` | the OpenGL backend and its private loader (contract at the top of `backend.native.titan`) |
 | `src/gpu/*.browser.titan` | the WebGL2 backend (same contract) |
 | `web/*.d.ts`, `web/*.bindings.mjs` | the WebGL2 grants and the manifests `titan-dts-gen` generates from them |
-| `tests/` | conformance suites (`*_test.titan`), browser-only suites, the GL hosts and the Chromium runner |
+| `src/gpu/uniform.titan` | `gpu.uniform_block` (std140) |
+| `src/gpu/{math,mesh,batch}/` | `gpu.math`, `gpu.mesh`, `gpu.batch` (pure Titan) |
+| `src/gpu/cui/` | `gpu.cui` (`open.native.titan`/`open.browser.titan`: the device and lent texture per target) |
+| `tests/` | conformance suites (`*_test.titan`, `kit_*_test.titan` for the helpers), browser-only suites, the GL hosts and the Chromium runner |
+| `tests-cui/` | the `gpu.cui` suites and the issue #1 acceptance probes, on a real `cui.app.App` |
+| `examples/` | `viewport-demo` (the issue #1 room in a CUI app) and `gpu-only` (no CUI) |
+| `titan-gpu-0.1.0-1.rockspec`, `titan-gpu-browser-0.1.0-1.rockspec` | the native and browser rocks (`stage`, `stage-browser`) |
 | `scripts/build_gpu.lua` | all build logic (`Makefile` wraps it) |

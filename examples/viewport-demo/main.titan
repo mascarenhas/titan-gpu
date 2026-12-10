@@ -1,0 +1,137 @@
+--- titan-gpu viewport demo: the issue #1 room (`iso_room`) docked in a CUI split next to an
+-- inspector. The scene renders into a `gpu.cui` Viewport (zero copies); the inspector's
+-- controls move the player and the light, pause the walk, and show what the renderer does.
+-- The scene has the keyboard from the start (arrow keys walk); a drag or the wheel turns the
+-- light around the room.
+--
+--   viewport-demo [--opengl] [--frames N]
+--     --opengl     force CUI's OpenGL renderer (CUI otherwise keeps its software renderer on a
+--                  software OpenGL such as Mesa's llvmpipe, and the scene has no device)
+--     --frames N   N > 0: quit after N frames (smoke runs)
+local cui = import "cui"
+local app = import "cui.app"
+local controls = import "cui.controls"
+local layout = import "cui.layout"
+local gcui = import "gpu.cui"
+local iso = import "iso_room"
+local io = import "io"
+local math = import "math"
+
+local record State
+  px: float
+  py: float
+  light_angle: float
+  walking: boolean
+  t: float
+  renders: integer
+  device: string
+  scene: iso.Scene?
+end
+
+-- The walk: around the front wall, behind it and back in front of it.
+local function walk(s: State, dt: float)
+  s.t = s.t + dt * 0.25
+  const a = s.t * 2.0 * math.pi
+  s.px = 2.6 + math.cos(a) * 1.6
+  s.py = 3.9 + math.sin(a) * 1.4
+end
+
+local function light_position(s: State): (float, float)
+  return 3.0 + math.cos(s.light_angle) * 1.6, 2.6 + math.sin(s.light_angle) * 1.2
+end
+
+function main(args: {string}): integer
+  local limit = 0
+  local renderer = app.RENDERER_AUTO
+  local i = 1
+  while i <= #args do
+    if args[i] == "--opengl" then
+      renderer = app.RENDERER_OPENGL
+    elseif args[i] == "--frames" and i < #args then
+      i = i + 1
+      limit = math.tointeger(args[i]) or 0
+    else
+      io.print("usage: viewport-demo [--opengl] [--frames N]")
+      return 2
+    end
+    i = i + 1
+  end
+  const window = app.create { title = "titan-gpu viewport demo", width = 1000, height = 620, renderer = renderer }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport()
+  defer view:close()
+  const s = State { px = 2.9, py = 3.3, light_angle = -0.7, walking = true, t = 0.0, renders = 0,
+                    device = "no GPU device (software renderer)", scene = nil }
+  defer do
+    const scene? = s.scene
+    if scene ~= nil then scene:close() end
+  end
+  local frames = 0
+  window:run(function (u: cui.Context)
+    frames = frames + 1
+    if limit > 0 and frames >= limit then window:quit() end
+    local moved = false
+    layout.split { ui = u, id = "workspace", ratio = 0.3, vertical = false, body_first = function ()
+      layout.column { ui = u, id = "inspector", body = function ()
+        controls.heading(u, "Room inspector", 3)
+        local changed = false
+        changed, s.walking = controls.switch { ui = u, label = "Walk", value = s.walking }
+        moved = moved or changed
+        local px_changed, py_changed, light_changed = false, false, false
+        px_changed, s.px = controls.slider { ui = u, label = "Player x", min = 0.2, max = 5.8, value = s.px,
+                                             show_value = true }
+        py_changed, s.py = controls.slider { ui = u, label = "Player y", min = 0.2, max = 5.8, value = s.py,
+                                             show_value = true }
+        light_changed, s.light_angle = controls.slider { ui = u, label = "Light angle", min = -3.14, max = 3.14,
+                                                         value = s.light_angle, show_value = true }
+        moved = moved or px_changed or py_changed or light_changed
+        controls.muted(u, "Renders: " .. s.renders)
+        controls.muted(u, s.device)
+      end }
+    end, body_second = function ()
+      if frames == 1 then view:focus(u, "room") end
+      const it = view:show(u, "room", function (target)
+        const dev? = host:device()
+        if dev == nil then return end
+        local scene? = s.scene
+        if scene == nil or scene:device() ~= dev then
+          if scene ~= nil then scene:close() end
+          scene = iso.open(dev)
+          s.scene = scene
+          s.device = dev:describe()
+        end
+        const lx, ly = light_position(s)
+        scene:render(target, s.px, s.py, lx, ly)
+        s.renders = s.renders + 1
+      end, s.walking or moved, nil, nil, true)
+      if it.wheel_y ~= 0.0 or it.drag_dx ~= 0.0 then
+        s.light_angle = s.light_angle + it.wheel_y * 0.2 + it.drag_dx * 0.01
+        u:request_redraw()
+      end
+      if it.focused then
+        local dx, dy = 0.0, 0.0
+        if u:key_down(cui.KEY_RIGHT) then dx = dx + 1.0 end
+        if u:key_down(cui.KEY_LEFT) then dx = dx - 1.0 end
+        if u:key_down(cui.KEY_DOWN) then dy = dy + 1.0 end
+        if u:key_down(cui.KEY_UP) then dy = dy - 1.0 end
+        if dx ~= 0.0 or dy ~= 0.0 then
+          -- Screen directions onto the map: right = (+x, -y), down = (+x, +y).
+          const step = u:delta_time() * 2.0
+          s.px = math.max(0.2, math.min(5.8, s.px + (dx + dy) * step * 0.7))
+          s.py = math.max(0.2, math.min(5.8, s.py + (dy - dx) * step * 0.7))
+          s.walking = false
+          u:request_redraw()
+        end
+      end
+    end }
+    if s.walking then
+      walk(s, math.min(u:delta_time(), 0.1))
+      u:request_redraw()
+    end
+  end)
+  io.print("viewport-demo: " .. frames .. " frames, " .. s.renders .. " renders on " .. s.device)
+  return 0
+end

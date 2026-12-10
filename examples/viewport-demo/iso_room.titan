@@ -1,0 +1,386 @@
+--- titan-cui issue #1 in one scene: a fixed 2:1 isometric room corner with a door, lit by one
+-- light whose visibility polygon (computed on the CPU from the wall segments) is drawn into a
+-- lightmap and multiplied over the floor, giving hard shadow edges; a player that fades only the
+-- foreground wall tiles in front of it, which keep casting their shadows; an additive glow.
+--
+-- Built from data in this file (no third-party art) with `gpu`, `gpu.batch` and `gpu.math`.
+-- Map coordinates are in tiles: x runs down-right on screen, y down-left; the floor is
+-- 0 .. ROOM in both; walls stand on the map lines listed in `walls`.
+-- @module iso_room
+local gpu = import "gpu"
+local batch = import "gpu.batch"
+local gmath = import "gpu.math"
+local math = import "math"
+local strings = import "string"
+
+--- Floor tiles per side.
+const ROOM: integer = 6
+--- A tile's diamond in scene units (before the fit to the target).
+const TILE_WIDTH: float = 64.0
+const TILE_HEIGHT: float = 32.0
+--- Wall height in scene units.
+const WALL_HEIGHT: float = 48.0
+--- The front wall: three tiles along y = FRONT_Y, x from FRONT_X0 to FRONT_X0 + 3.
+const FRONT_Y: float = 4.0
+const FRONT_X0: integer = 1
+--- The door: a gap in the back wall along x = 0, from y = DOOR_Y to DOOR_Y + 1.
+const DOOR_Y: integer = 2
+--- Opacity of a wall tile in front of the player.
+const FADE_ALPHA: float = 0.3
+--- The player's sprite in scene units (its feet at its map position).
+const PLAYER_WIDTH: float = 24.0
+const PLAYER_HEIGHT: float = 40.0
+
+--- Floor colors (RGB bytes) of tiles with (x + y) even and odd, and of walls.
+const FLOOR_A: {integer} = { 196, 176, 140 }
+const FLOOR_B: {integer} = { 176, 160, 128 }
+const WALL: {integer} = { 120, 96, 168 }
+--- Shading of wall faces along x (the back wall at y = 0, the front wall) and along y.
+const SHADE_X: float = 0.85
+const SHADE_Y: float = 0.65
+--- The lightmap: unlit level, and the light's color where it reaches.
+const AMBIENT: float = 0.25
+const LIGHT_R: float = 1.0
+const LIGHT_G: float = 0.9
+const LIGHT_B: float = 0.7
+
+-- Atlas: four 16 x 16 cells in a row: floor A, floor B, wall, player.
+local const CELL: integer = 16
+
+local function put(w: strings.StringWriter, r: integer, g: integer, b: integer, a: integer)
+  w:write(strings.pack("BBBB", r, g, b, a))
+end
+
+local function atlas_pixels(): string
+  const w = strings.writer()
+  for y = 0, CELL - 1 do
+    for cell = 0, 3 do
+      for x = 0, CELL - 1 do
+        if cell <= 1 then
+          const c = cell == 0 and FLOOR_A or FLOOR_B
+          if x == 0 or y == 0 then put(w, c[1] - 40, c[2] - 40, c[3] - 36, 255) else put(w, c[1], c[2], c[3], 255) end
+        elseif cell == 2 then
+          if x == 0 then put(w, WALL[1] - 30, WALL[2] - 26, WALL[3] - 38, 255) else put(w, WALL[1], WALL[2], WALL[3], 255) end
+        else
+          const dx, dy = (x - 7.5) / 7.5, (y - 9.5) / 6.5
+          if dx * dx + dy * dy <= 1.0 or (x >= 5 and x <= 10 and y >= 1 and y <= 5) then
+            put(w, 230, 90, 60, 255)
+          else
+            put(w, 0, 0, 0, 0)
+          end
+        end
+      end
+    end
+  end
+  return w:drain()
+end
+
+local function cell_u(cell: integer): (float, float)
+  return cell / 4.0, (cell + 1) / 4.0
+end
+
+-- Wall segments (map coordinates) ------------------------------------------------------------------
+
+--- One wall: a segment of the map from (x0, y0) to (x1, y1).
+record Segment
+  const x0: float
+  const y0: float
+  const x1: float
+  const y1: float
+end
+
+--- The walls that block light: the back wall along y = 0, the back wall along x = 0 with the
+-- door, and the front wall.
+function walls(): {Segment}
+  return {
+    Segment { x0 = 0.0, y0 = 0.0, x1 = ROOM * 1.0, y1 = 0.0 },
+    Segment { x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = DOOR_Y * 1.0 },
+    Segment { x0 = 0.0, y0 = DOOR_Y + 1.0, x1 = 0.0, y1 = ROOM * 1.0 },
+    Segment { x0 = FRONT_X0 * 1.0, y0 = FRONT_Y, x1 = FRONT_X0 + 3.0, y1 = FRONT_Y },
+  }
+end
+
+-- Where the ray from (ox, oy) along (dx, dy) first meets `s` (its parameter), or -1.
+local function hit(ox: float, oy: float, dx: float, dy: float, s: Segment): float
+  const ex, ey = s.x1 - s.x0, s.y1 - s.y0
+  const den = dx * ey - dy * ex
+  if den == 0.0 then return -1.0 end
+  const t = ((s.x0 - ox) * ey - (s.y0 - oy) * ex) / den
+  const u = ((s.x0 - ox) * dy - (s.y0 - oy) * dx) / den
+  if t <= 1e-9 or u < 0.0 or u > 1.0 then return -1.0 end
+  return t
+end
+
+--- The polygon of map points visible from (lx, ly) among `segments` (bounded by a large box):
+-- x, y pairs in angular order.
+function visibility(lx: float, ly: float, segments: const? {Segment}): {float}
+  const all: {Segment} = {}
+  for i = 1, #segments do all[#all + 1] = segments[i] end
+  const far = 64.0
+  all[#all + 1] = Segment { x0 = lx - far, y0 = ly - far, x1 = lx + far, y1 = ly - far }
+  all[#all + 1] = Segment { x0 = lx + far, y0 = ly - far, x1 = lx + far, y1 = ly + far }
+  all[#all + 1] = Segment { x0 = lx + far, y0 = ly + far, x1 = lx - far, y1 = ly + far }
+  all[#all + 1] = Segment { x0 = lx - far, y0 = ly + far, x1 = lx - far, y1 = ly - far }
+  const angles: {float} = {}
+  for i = 1, #all do
+    const s = all[i]
+    for e = 0, 1 do
+      const px, py = e == 0 and s.x0 or s.x1, e == 0 and s.y0 or s.y1
+      const a = math.atan(py - ly, px - lx)
+      angles[#angles + 1] = a - 1e-5
+      angles[#angles + 1] = a
+      angles[#angles + 1] = a + 1e-5
+    end
+  end
+  -- Insertion sort (a few dozen angles).
+  for i = 2, #angles do
+    const a = angles[i]
+    local j = i - 1
+    while j >= 1 and angles[j] > a do
+      angles[j + 1] = angles[j]
+      j = j - 1
+    end
+    angles[j + 1] = a
+  end
+  const out: {float} = {}
+  for i = 1, #angles do
+    const dx, dy = math.cos(angles[i]), math.sin(angles[i])
+    local best = -1.0
+    for k = 1, #all do
+      const t = hit(lx, ly, dx, dy, all[k])
+      if t > 0.0 and (best < 0.0 or t < best) then best = t end
+    end
+    if best > 0.0 then
+      out[#out + 1] = lx + dx * best
+      out[#out + 1] = ly + dy * best
+    end
+  end
+  return out
+end
+
+--- Whether the light at (lx, ly) reaches map point (x, y).
+function lit(lx: float, ly: float, x: float, y: float, segments: const? {Segment}): boolean
+  const dx, dy = x - lx, y - ly
+  for i = 1, #segments do
+    const t = hit(lx, ly, dx, dy, segments[i])
+    if t > 0.0 and t < 1.0 then return false end
+  end
+  return true
+end
+
+--- Whether front wall tile `tile` (0, 1 or 2) stands in front of a player at (px, py): the
+-- player is behind the wall and its sprite overlaps the tile's face on screen.
+function fades(tile: integer, px: float, py: float): boolean
+  if py >= FRONT_Y or py < FRONT_Y - 2.5 then return false end
+  const sx = gmath.iso_project(px, py, TILE_WIDTH, TILE_HEIGHT).x
+  const left = gmath.iso_project(FRONT_X0 + tile * 1.0, FRONT_Y, TILE_WIDTH, TILE_HEIGHT).x
+  const right = left + TILE_WIDTH * 0.5
+  return sx + PLAYER_WIDTH * 0.5 > left and sx - PLAYER_WIDTH * 0.5 < right
+end
+
+-- Fitting the room to a target -----------------------------------------------------------------------
+
+--- How scene units map to a target's pixels: pixel = offset + scale * scene unit.
+record Fit
+  const scale: float
+  const ox: float
+  const oy: float
+end
+
+--- The fit of the room (floor, walls) centered in a `width` x `height` target.
+function fit(width: integer, height: integer): Fit
+  -- Scene bounds: x in [-ROOM * TW/2, ROOM * TW/2], y in [-WALL_HEIGHT, ROOM * TH].
+  const bw = ROOM * TILE_WIDTH
+  const top, bottom = -WALL_HEIGHT, ROOM * TILE_HEIGHT
+  const k = math.min((width - 8.0) / bw, (height - 8.0) / (bottom - top))
+  return Fit { scale = k, ox = width * 0.5, oy = height * 0.5 - k * (top + bottom) * 0.5 }
+end
+
+--- The target pixel (from the top-left) of map point (x, y) at height `z` (scene units).
+function Fit:pixel(x: float, y: float, z: float?): (float, float)
+  const p = gmath.iso_project(x, y, TILE_WIDTH, TILE_HEIGHT)
+  return self.ox + self.scale * p.x, self.oy + self.scale * (p.y - (z or 0.0))
+end
+
+--- The target pixel of scene point (sx, sy).
+function Fit:scene_pixel(sx: float, sy: float): (float, float)
+  return self.ox + self.scale * sx, self.oy + self.scale * sy
+end
+
+-- The scene ----------------------------------------------------------------------------------------
+
+--- The room's GPU objects on one device.
+record Scene
+  local const dev: gpu.Device
+  local const alpha: gpu.Pipeline
+  local const multiply: gpu.Pipeline
+  local const flat: gpu.Pipeline
+  local const glow: gpu.Pipeline
+  local const atlas: gpu.Texture
+  local const nearest: gpu.Sampler
+  local const lights: batch.Batch
+  local const world: batch.Batch
+  local const screen: batch.Batch
+  local light_color: gpu.Texture?
+  local light_target: gpu.Target?
+  local closed: boolean
+end
+
+--- The room's objects on `dev`.
+function open(dev: gpu.Device): Scene
+  const alpha = batch.pipeline(dev, gpu.BLEND_ALPHA)
+  const multiply = batch.pipeline(dev, gpu.BLEND_MULTIPLY)
+  const flat = batch.pipeline(dev, gpu.BLEND_OPAQUE, false)
+  const glow = batch.pipeline(dev, gpu.BLEND_ADDITIVE, false)
+  const atlas = dev:create_texture(CELL * 4, CELL, atlas_pixels())
+  const nearest = dev:create_sampler(gpu.FILTER_NEAREST)
+  return Scene { dev = dev, alpha = alpha, multiply = multiply, flat = flat, glow = glow, atlas = atlas,
+                 nearest = nearest, lights = batch.new(256), world = batch.new(512), screen = batch.new(8),
+                 light_color = nil, light_target = nil, closed = false }
+end
+
+--- The device the scene was made with.
+function Scene:device(): gpu.Device
+  return self.dev
+end
+
+local function Scene:lightmap(width: integer, height: integer): gpu.Target
+  const current? = self.light_target
+  if current ~= nil and current.width == width and current.height == height then return current end
+  if current ~= nil then current:close() end
+  const old? = self.light_color
+  if old ~= nil then old:close() end
+  self.light_target = nil
+  self.light_color = nil
+  const color = self.dev:create_texture(width, height)
+  self.light_color = color
+  const target = self.dev:create_target(color, false, false)
+  self.light_target = target
+  return target
+end
+
+-- Floor tile (i, j) as a diamond.
+local function floor_tile(b: batch.Batch, i: integer, j: integer)
+  const tw, th = TILE_WIDTH, TILE_HEIGHT
+  const top = gmath.iso_project(i * 1.0, j * 1.0, tw, th)
+  const u0, u1 = cell_u((i + j) % 2)
+  b:corners(top.x, top.y, top.x + tw * 0.5, top.y + th * 0.5, top.x, top.y + th, top.x - tw * 0.5, top.y + th * 0.5,
+            u0, 0.0, u1, 1.0)
+end
+
+-- The face of a wall standing on the map line from (x0, y0) to (x1, y1) (left to right on
+-- screen), shaded and faded.
+local function wall_face(b: batch.Batch, x0: float, y0: float, x1: float, y1: float, shade: float, alpha: float)
+  const l = gmath.iso_project(x0, y0, TILE_WIDTH, TILE_HEIGHT)
+  const r = gmath.iso_project(x1, y1, TILE_WIDTH, TILE_HEIGHT)
+  const u0, u1 = cell_u(2)
+  b:corners(l.x, l.y - WALL_HEIGHT, r.x, r.y - WALL_HEIGHT, r.x, r.y, l.x, l.y, u0, 0.0, u1, 1.0, shade, shade, shade,
+            alpha)
+end
+
+--- Renders the room into `target` with the player at map point (`px`, `py`) and the light at
+-- (`lx`, `ly`) (default (4.5, 1.5)).
+function Scene:render(target: gpu.Target, px: float, py: float, lx: float?, ly: float?)
+  if self.closed then raise gpu.Error { operation = "gpu.closed", message = "iso_room: Scene used after close" } end
+  const dev = self.dev
+  const W, H = target.width, target.height
+  const f = fit(W, H)
+  const lightx, lighty = lx or 4.5, ly or 1.5
+  const segs = walls()
+  const screen_view = gmath.ortho(0.0, W * 1.0, H * 1.0, 0.0, -1.0, 1.0)
+  const view = gmath.mul(screen_view, gmath.mul(gmath.translate(f.ox, f.oy, 0.0), gmath.scale(f.scale, f.scale, 1.0)))
+
+  -- The lightmap: the visibility polygon (in scene units) as one flat fan from the light.
+  const poly = visibility(lightx, lighty, segs)
+  const scene_poly: {float} = {}
+  for i = 1, #poly // 2 do
+    const p = gmath.iso_project(poly[2 * i - 1], poly[2 * i], TILE_WIDTH, TILE_HEIGHT)
+    scene_poly[2 * i - 1] = p.x
+    scene_poly[2 * i] = p.y
+  end
+  const lc = gmath.iso_project(lightx, lighty, TILE_WIDTH, TILE_HEIGHT)
+  self.lights:clear()
+  self.lights:fan(lc.x, lc.y, scene_poly, LIGHT_R, LIGHT_G, LIGHT_B, 1.0, LIGHT_R, LIGHT_G, LIGHT_B, 1.0)
+
+  -- The world: floor; then walls and the player in depth order; then the light's glow.
+  const w = self.world
+  w:clear()
+  for j = 0, ROOM - 1 do
+    for i = 0, ROOM - 1 do floor_tile(w, i, j) end
+  end
+  const floor_end = w:index_count()
+  for i = 0, ROOM - 1 do wall_face(w, i * 1.0, 0.0, i + 1.0, 0.0, SHADE_X, 1.0) end
+  for j = ROOM - 1, 0, -1 do
+    if j ~= DOOR_Y then wall_face(w, 0.0, j + 1.0, 0.0, j * 1.0, SHADE_Y, 1.0) end
+  end
+  const player_tint = lit(lightx, lighty, px, py, segs) and 1.0 or AMBIENT
+  const feet = gmath.iso_project(px, py, TILE_WIDTH, TILE_HEIGHT)
+  const pu0, pu1 = cell_u(3)
+  const in_front = py > FRONT_Y
+  if not in_front then
+    w:sprite(feet.x, feet.y, PLAYER_WIDTH, PLAYER_HEIGHT, 0.0, PLAYER_WIDTH * 0.5, PLAYER_HEIGHT, pu0, 0.0, pu1, 1.0,
+             player_tint, player_tint, player_tint, 1.0)
+  end
+  for t = 0, 2 do
+    const x0 = FRONT_X0 + t * 1.0
+    wall_face(w, x0, FRONT_Y, x0 + 1.0, FRONT_Y, SHADE_X, fades(t, px, py) and FADE_ALPHA or 1.0)
+  end
+  if in_front then
+    w:sprite(feet.x, feet.y, PLAYER_WIDTH, PLAYER_HEIGHT, 0.0, PLAYER_WIDTH * 0.5, PLAYER_HEIGHT, pu0, 0.0, pu1, 1.0,
+             player_tint, player_tint, player_tint, 1.0)
+  end
+  const walls_end = w:index_count()
+  const ring: {float} = {}
+  for i = 0, 15 do
+    const a = i / 16.0 * 2.0 * math.pi
+    ring[#ring + 1] = lc.x + math.cos(a) * 14.0
+    ring[#ring + 1] = lc.y - 30.0 + math.sin(a) * 9.0
+  end
+  w:fan(lc.x, lc.y - 30.0, ring, 1.0, 0.85, 0.5, 0.9, 1.0, 0.6, 0.2, 0.0)
+
+  -- The lightmap over the whole target (its rows are bottom-up: flip V).
+  const sc = self.screen
+  sc:clear()
+  sc:quad(0.0, 0.0, W * 1.0, H * 1.0, 0.0, 1.0, 1.0, 0.0)
+
+  self.lights:upload(dev, view)
+  w:upload(dev, view)
+  sc:upload(dev, screen_view)
+  const lightmap = self:lightmap(W, H)
+  dev:pass(lightmap, function (p: gpu.Pass)
+    p:set_pipeline(self.flat)
+    self.lights:draw(p)
+  end, gpu.rgba(AMBIENT, AMBIENT, AMBIENT, 1.0))
+  dev:pass(target, function (p: gpu.Pass)
+    p:set_pipeline(self.alpha)
+    p:set_texture(0, self.atlas, self.nearest)
+    w:draw(p, 0, floor_end)
+    p:set_pipeline(self.multiply)
+    p:set_texture(0, lightmap.color, self.nearest)
+    sc:draw(p)
+    p:set_pipeline(self.alpha)
+    p:set_texture(0, self.atlas, self.nearest)
+    w:draw(p, floor_end, walls_end - floor_end)
+    p:set_pipeline(self.glow)
+    w:draw(p, walls_end)
+  end, gpu.rgba(0.06, 0.05, 0.08, 1.0))
+end
+
+--- Closes the scene's objects. Idempotent; never raises.
+function Scene:close()
+  if self.closed then return end
+  self.closed = true
+  self.lights:close()
+  self.world:close()
+  self.screen:close()
+  const t? = self.light_target
+  if t ~= nil then t:close() end
+  const c? = self.light_color
+  if c ~= nil then c:close() end
+  self.atlas:close()
+  self.nearest:close()
+  self.alpha:close()
+  self.multiply:close()
+  self.flat:close()
+  self.glow:close()
+end

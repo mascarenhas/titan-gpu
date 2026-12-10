@@ -20,6 +20,18 @@
 --                grants one it never invokes)
 --   audit-linux  linux: the provider needs no GL, EGL or window-system library (NEEDED is libc,
 --                libm and libgcc_s only; no gl*/egl* symbol is imported)
+--   cui-tests    build <out>/cui-tests/gpu-cui-tests (tests-cui: gpu.cui and the issue #1 scene
+--                on a real cui.app.App; needs titan-cui, see --cui)
+--   cui-test     cui-tests, then run them on each display of --display (x11 under its own Xvfb,
+--                wayland under its own headless cage; the suites force CUI's OpenGL renderer)
+--   examples     build the examples: <out>/examples/viewport-demo (needs titan-cui) and
+--                <out>/examples/gpu-only
+--   consumer     the provider as an outside consumer sees it: examples/gpu-only built against
+--                <out> alone (no cui anywhere on the path), dynamic and --static, and run
+--   stage        copy a built native provider into a rock: <to>/dist/modules/gpu.so, gpu.a
+--                (--from DIR, --to DIR; titan-install publishes them)
+--   stage-browser copy a built browser gpu.a and the manifests into a rock's dist/browser:
+--                <to>/gpu.a, <to>/gpu/webgl.bindings.mjs, <to>/gpu/capture.bindings.mjs
 --   print-out    the output directory these options select
 --
 -- Options:
@@ -34,6 +46,12 @@
 --   --chrome PATH     headless Chromium ($TITAN_CHROME)
 --   --cui-webgl FILE  CUI's generated cui-webgl.bindings.mjs, for the CUI-grants-only gate
 --                     ($GPU_CUI_WEBGL_BINDINGS, else ../titan-cui/gen/browser/ next to this tree)
+--   --display LIST    cui-test: x11, wayland or x11,wayland (default x11,wayland)
+--   --cui DIR         a titan-cui provider directory (cui.so/cui.a, or the browser cui.a) for
+--                     gpu.cui, the examples and tests-cui, put first on TITAN_PATH_0_6; default:
+--                     cui as installed in the SDK tree
+--   --from DIR        stage, stage-browser: the build output to take
+--   --to DIR          stage: the rock's prefix; stage-browser: its dist/browser directory
 --   -v                echo every command
 --
 -- Environment: TITAN_BUILD_PROFILE (production|validation, default production);
@@ -48,10 +66,10 @@ local ROOT = script_root()
 local WINDOWS = package.config:sub(1, 1) == "\\"
 local VERBOSE = false
 
--- The provider's modules, per target. Slices add theirs here (gpu.math, gpu.mesh, gpu.batch,
--- gpu.cui).
-local NATIVE_ROOTS = { "gpu" }
-local BROWSER_ROOTS = { "gpu" }
+-- The provider's modules, per target. gpu.cui imports cui (titan-cui): installed in the SDK
+-- tree, or a provider directory named with --cui DIR.
+local NATIVE_ROOTS = { "gpu", "gpu.math", "gpu.mesh", "gpu.batch", "gpu.cui" }
+local BROWSER_ROOTS = { "gpu", "gpu.math", "gpu.mesh", "gpu.batch", "gpu.cui" }
 -- Private C of the native backend (not installed; compiled into the provider).
 local NATIVE_C = { "src/gpu/gl.c" }
 -- The test-only GL hosts (tests/gl_host: surfaceless EGL natively, WebGL2 in the browser) and
@@ -133,7 +151,7 @@ local function parse_args(argv)
    local o = { titanc = os.getenv("TITANC") or "titanc", root = "build", jobs = tonumber(os.getenv("TITAN_JOBS") or "") or 4,
                apis = { "core", "es" }, extra = {}, dts_gen = os.getenv("TITAN_DTS_GEN") or "titan-dts-gen",
                node = os.getenv("TITAN_NODE") or "node", chrome = os.getenv("TITAN_CHROME"),
-               cui_webgl = os.getenv("GPU_CUI_WEBGL_BINDINGS") }
+               cui_webgl = os.getenv("GPU_CUI_WEBGL_BINDINGS"), displays = { "x11", "wayland" } }
    local i = 1
    while i <= #argv do
       local a = argv[i]
@@ -161,12 +179,24 @@ local function parse_args(argv)
       elseif a == "--node" then o.node = value()
       elseif a == "--chrome" then o.chrome = value()
       elseif a == "--cui-webgl" then o.cui_webgl = value()
+      elseif a == "--cui" then o.cui = value()
+      elseif a == "--from" then o.from = value()
+      elseif a == "--to" then o.to = value()
+      elseif a == "--display" then
+         o.displays = {}
+         for name in value():gmatch("[^,]+") do
+            if name ~= "x11" and name ~= "wayland" then fail("--display takes x11, wayland or x11,wayland") end
+            o.displays[#o.displays + 1] = name
+         end
       elseif a == "-v" then VERBOSE = true
       elseif a:sub(1, 1) ~= "-" and not o.command then o.command = a
       else fail("unknown option " .. a) end
       i = i + 1
    end
-   if not o.command then fail("no command (build, lint, tests, test, gen, gen-check, audit-linux, print-out)") end
+   if not o.command then
+      fail("no command (build, lint, tests, test, gen, gen-check, audit-linux, cui-tests, cui-test, examples, "
+           .. "consumer, stage, stage-browser, print-out)")
+   end
    o.profile = os.getenv("TITAN_BUILD_PROFILE") or "production"
    if o.profile ~= "production" and o.profile ~= "validation" then
       fail("TITAN_BUILD_PROFILE is production or validation")
@@ -174,6 +204,7 @@ local function parse_args(argv)
    o.platform = o.target == "browser" and "browser" or host_platform()
    o.out = o.output or (o.root .. "/" .. o.platform .. "-" .. o.profile)
    o.env = { "TITAN_BUILD_PROFILE=" .. o.profile }
+   if o.cui then o.env[#o.env + 1] = "TITAN_PATH_0_6=" .. o.cui .. ";;" end
    return o
 end
 
@@ -217,6 +248,21 @@ local function cmd_lint(o)
                    "-I", ROOT .. "/src", "-I", ROOT .. "/tests" })
    append(tests, TEST_SUPPORT)
    run(tests, o.env)
+   if o.target ~= "browser" then
+      -- The gpu.cui suites (with the issue #1 scene they import) and the examples.
+      local cui_tests = { o.titanc }
+      append(cui_tests, LINT)
+      append(cui_tests, { "--test", "--test-dir", ROOT .. "/tests-cui", "-t",
+                          ROOT .. "/src;" .. ROOT .. "/tests-cui;" .. ROOT .. "/examples/viewport-demo",
+                          "-I", ROOT .. "/src", "app_support", "iso_room" })
+      run(cui_tests, o.env)
+      for _, example in ipairs({ "viewport-demo", "gpu-only" }) do
+         local argv2 = { o.titanc }
+         append(argv2, LINT)
+         append(argv2, { "-t", ROOT .. "/src;" .. ROOT .. "/examples/" .. example, "-I", ROOT .. "/src", "main" })
+         run(argv2, o.env)
+      end
+   end
    io.write("lint", o.target == "browser" and " (browser)" or "", ": clean\n")
 end
 
@@ -430,6 +476,149 @@ local function cmd_audit_linux(o)
    io.write("audit-linux: ", so, " NEEDED = ", table.concat(needed, ", "), "; no GL/EGL symbol imported\n")
 end
 
+-- gpu.cui suites (tests-cui) and the examples -------------------------------------------------------
+
+local function cui_test_exe(o)
+   return o.out .. "/cui-tests/gpu-cui-tests"
+end
+
+local function cmd_cui_tests(o)
+   if o.target == "browser" then fail("cui-tests are native") end
+   local tree = ROOT .. "/src;" .. ROOT .. "/tests-cui;" .. ROOT .. "/examples/viewport-demo"
+   local args = { "-q", "--test", "-o", o.out .. "/cui-tests", "--tree", tree, "-I", ROOT .. "/src",
+                  "--test-dir", ROOT .. "/tests-cui", "--exe", cui_test_exe(o) }
+   append(args, c_sources(NATIVE_C))
+   titanc(o, args)
+end
+
+local function have(cmd)
+   return os.execute("command -v " .. cmd .. " >/dev/null 2>&1") == true
+end
+
+-- Runs argv where windows open on display d: "x11" under an Xvfb server of its own, "wayland"
+-- under a headless cage compositor of its own, each with an empty private XDG_RUNTIME_DIR and
+-- the desktop's display variables unset (as titan-cui's own suites run).
+local function run_on_display(d, argv, env)
+   if d == "x11" and not have("xvfb-run") then fail("X11 runs need xvfb-run") end
+   if d == "wayland" and not have("cage") then fail("Wayland runs need cage, a headless wlroots compositor") end
+   local p = io.popen("mktemp -d /tmp/gpu-xdg.XXXXXX", "r") or fail("mktemp")
+   local xdg = p:read("a"):gsub("%s+$", "")
+   p:close()
+   os.execute("chmod 700 " .. quote(xdg))
+   local cmd = { "env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR=" .. xdg }
+   append(cmd, env or {})
+   local ok
+   if d == "wayland" then
+      local status = xdg .. "/status"
+      append(cmd, { "WLR_BACKENDS=headless", "WLR_LIBINPUT_NO_DEVICES=1", "WLR_RENDERER=pixman", "cage", "--",
+                    "sh", "-c", "unset DISPLAY; " .. cmdline(argv) .. "; echo $? > " .. quote(status) })
+      run(cmd, nil, true)
+      local f = io.open(status, "r")
+      ok = f ~= nil and (f:read("a") or ""):match("^%s*(%d+)") == "0"
+      if f then f:close() end
+   else
+      append(cmd, { "xvfb-run", "-a", "-s", "-screen 0 1280x800x24 -noreset" })
+      append(cmd, argv)
+      ok = run(cmd, nil, true)
+   end
+   os.execute("rm -rf " .. quote(xdg))
+   return ok
+end
+
+local function cmd_cui_test(o)
+   cmd_cui_tests(o)
+   local failed = false
+   for _, d in ipairs(o.displays) do
+      io.write("== gpu.cui suites on ", d == "x11" and "X11 (Xvfb)" or "Wayland (cage)", "\n")
+      io.flush()
+      local argv = { "timeout", "600", cui_test_exe(o) }
+      append(argv, o.extra)
+      local env = { "CUI_BACKEND=" .. d, "GPU_CUI_DISPLAY=" .. d }
+      -- The suites load cui's provider at run time too.
+      if o.cui then env[#env + 1] = "TITAN_PATH_0_6=" .. o.cui .. ";;" end
+      if os.getenv("GPU_SHOTS") then env[#env + 1] = "GPU_SHOTS=" .. os.getenv("GPU_SHOTS") end
+      if not run_on_display(d, argv, env) then failed = true end
+   end
+   if failed then fail("gpu.cui suites failed") end
+end
+
+local function cmd_examples(o)
+   if o.target == "browser" then fail("examples are native here") end
+   local demo = { "-q", "-o", o.out .. "/examples/viewport-demo.out", "--tree",
+                  ROOT .. "/src;" .. ROOT .. "/examples/viewport-demo", "-I", ROOT .. "/src",
+                  "--exe", o.out .. "/examples/viewport-demo" }
+   append(demo, c_sources(NATIVE_C))
+   append(demo, { "main" })
+   titanc(o, demo)
+   local only = { "-q", "-o", o.out .. "/examples/gpu-only.out", "--tree", ROOT .. "/src;" .. ROOT .. "/examples/gpu-only",
+                  "-I", ROOT .. "/src", "--exe", o.out .. "/examples/gpu-only" }
+   append(only, c_sources(NATIVE_C))
+   append(only, { "main" })
+   titanc(o, only)
+   io.write("examples: ", o.out, "/examples/viewport-demo, ", o.out, "/examples/gpu-only\n")
+end
+
+-- examples/gpu-only built against the provider in <out> only: TITAN_PATH_0_6 names <out> and
+-- nothing else, so an import of cui (through gpu.cui) would fail to resolve.
+local function cmd_consumer(o)
+   if o.target == "browser" then fail("consumer is native here") end
+   local env = { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_6=" .. o.out .. ";;" }
+   for _, mode in ipairs({ "dynamic", "static" }) do
+      local dir = o.out .. "/consumer-" .. mode
+      local argv = { o.titanc, "-q", "-o", dir, "--tree", ROOT .. "/examples/gpu-only", "--exe", dir .. "/gpu-only" }
+      if mode == "static" then argv[#argv + 1] = "--static" end
+      argv[#argv + 1] = "main"
+      run(argv, env)
+      run({ dir .. "/gpu-only" }, { "TITAN_PATH_0_6=" .. o.out .. ";;" })
+      if o.platform == "linux" then
+         local dyn = capture({ "readelf", "-d", dir .. "/gpu-only" })
+         for lib in dyn:gmatch("%(NEEDED%)%s+Shared library: %[([^%]]+)%]") do
+            if lib:match("cui") or lib:match("GL") or lib:match("EGL") then fail(dir .. "/gpu-only needs " .. lib) end
+         end
+      end
+      io.write("consumer (", mode, "): ", dir, "/gpu-only built and ran without cui\n")
+   end
+end
+
+-- Rock staging ------------------------------------------------------------------------------------
+
+local function copy_file(from, to)
+   write_file(to, read_file(from) or fail("missing " .. from))
+end
+
+local function mkdir_p(dir)
+   if WINDOWS then
+      os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" 2>nul')
+   else
+      run({ "mkdir", "-p", dir })
+   end
+end
+
+-- The native rock: the provider into <to>/dist/modules, which titan-install publishes.
+local function cmd_stage(o)
+   local from, to = o.from or fail("stage needs --from DIR"), o.to or fail("stage needs --to DIR")
+   mkdir_p(to .. "/dist/modules")
+   local files = WINDOWS and { "gpu.dll" } or { "gpu.so", "gpu.a" }
+   for _, f in ipairs(files) do copy_file(from .. "/" .. f, to .. "/dist/modules/" .. f) end
+   io.write("stage: ", to, "/dist/modules (", table.concat(files, ", "), ")\n")
+end
+
+-- The browser rock: gpu.a (every member WebAssembly) into <to> (dist/browser) and the
+-- manifests into <to>/gpu/, which titan-install publishes below lib/titan-browser/0.6/.
+local function cmd_stage_browser(o)
+   local from, to = o.from or fail("stage-browser needs --from DIR"), o.to or fail("stage-browser needs --to DIR")
+   local archive = read_file(from .. "/gpu.a") or fail("no browser provider " .. from .. "/gpu.a")
+   if archive:sub(1, 8) ~= "!<arch>\n" or not archive:find("\0asm\1\0\0\0", 1, true) then
+      fail(from .. "/gpu.a is not a WebAssembly archive")
+   end
+   mkdir_p(to .. "/gpu")
+   write_file(to .. "/gpu.a", archive)
+   copy_file(ROOT .. "/web/gpu-webgl.bindings.mjs", to .. "/gpu/webgl.bindings.mjs")
+   copy_file(ROOT .. "/web/gpu-capture.bindings.mjs", to .. "/gpu/capture.bindings.mjs")
+   io.write("stage-browser: ", to, "/gpu.a, ", to, "/gpu/webgl.bindings.mjs and capture.bindings.mjs\n")
+end
+
+
 local o = parse_args(arg)
 if o.command == "build" then cmd_build(o)
 elseif o.command == "lint" then cmd_lint(o)
@@ -438,5 +627,11 @@ elseif o.command == "test" then cmd_test(o)
 elseif o.command == "gen" then cmd_gen(o, false)
 elseif o.command == "gen-check" then cmd_gen(o, true)
 elseif o.command == "audit-linux" then cmd_audit_linux(o)
+elseif o.command == "cui-tests" then cmd_cui_tests(o)
+elseif o.command == "cui-test" then cmd_cui_test(o)
+elseif o.command == "examples" then cmd_examples(o)
+elseif o.command == "consumer" then cmd_consumer(o)
+elseif o.command == "stage" then cmd_stage(o)
+elseif o.command == "stage-browser" then cmd_stage_browser(o)
 elseif o.command == "print-out" then io.write(o.out, "\n")
 else fail("unknown command " .. o.command) end

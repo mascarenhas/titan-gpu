@@ -1,0 +1,354 @@
+--- `gpu` inside titan-cui: a `Host` opens `gpu` devices on the GPU context a `cui.Context`
+-- draws with (an App's window or canvas, a `cui.hud` Hud's host context), and a `Viewport`
+-- shows what a device renders in a CUI canvas, with zero pixel copies.
+--
+-- The Context owns its context (`cui.Context` is a `gpu.ContextOwner` as it is): every
+-- device asks it whether its objects are alive and takes the context from it for each pass,
+-- so CUI and any number of devices never use the context at the same time.
+--
+-- A viewport's picture is a *lease*: an Image CUI creates and owns (`cui.draw.create_target`),
+-- lent to the device as an opaque `gpu.Texture` with a `gpu.Target` of the device's own.
+-- Leases are staged completely before they replace the current one, and each `show` paints
+-- the picture it rendered, whatever happens to the viewport later in the frame.
+--
+-- Order of teardown: close viewports and hosts (and your own GPU objects) before the App, as
+-- with `defer window:close()` first and `defer host:close()` after it. Closing the App first
+-- is safe too; it only forgoes the explicit GL deletes. All calls belong on the Task that
+-- builds the frames.
+--
+-- Panels over a viewport (a `cui.STACK` overlay of controls) must not fill the stack: give them
+-- `height = cui.FIT` (and a fitted or fixed width). A panel left at its default size covers
+-- the whole canvas and takes its hover and presses (CUI hit-tests the topmost box), while the
+-- wheel and focused keys still arrive, which is confusing to debug.
+-- @module gpu.cui
+local gpu = import "gpu.titan"
+local cui = import "cui"
+local draw = import "cui.draw"
+local math = import "math"
+
+local function fail(operation: string, message: string)
+  raise gpu.Error { operation = operation, message = message }
+end
+
+local function imin(a: integer, b: integer): integer
+  if a < b then return a end
+  return b
+end
+
+-- Host ----------------------------------------------------------------------------------------------
+
+--- The `gpu` side of one CUI Context.
+record Host
+  local const ui: cui.Context
+  local dev: gpu.Device?
+  local const viewports: {Viewport}
+  local closed: boolean
+end
+
+--- A host for `ui`'s GPU context. Cheap: no device is opened until `device` is called. Two
+-- hosts of one Context are legal (two devices sharing the context, one user at a time).
+function attach(ui: cui.Context): Host
+  return Host { ui = ui, dev = nil, viewports = {}, closed = false }
+end
+
+--- The device to draw with now, or nil when there is none: the Context draws with the software
+-- renderer, its (browser) context is lost right now, it is closed, or the host is. The same
+-- Device is returned for as long as its objects exist; after that (a restored context, a
+-- poisoned device) a NEW one is opened and returned. Keep what you make together with the
+-- device it was made with, and make it again when `device()` returns another one; the old
+-- objects need nothing but `close()`, which then makes no GL call.
+function Host:device(): gpu.Device?
+  if self.closed or self.ui:gl_epoch() == 0 then return nil end
+  const old? = self.dev
+  if old ~= nil and old:is_live() then return old end
+  const dev = open_device(self.ui)
+  self.dev = dev
+  if old ~= nil then old:close() end
+  return dev
+end
+
+--- A new viewport of this host.
+-- @param depth Give its target a depth (24-bit) + stencil (8-bit) buffer.
+function Host:viewport(depth: boolean?): Viewport
+  if self.closed then fail("gpu.closed", "Host:viewport: the host is closed") end
+  const v = Viewport { host = self, depth = depth == true, lease = nil, fresh = false, closed = false, held_id = 0,
+                       held = false, held_x = 0.0, held_y = 0.0 }
+  self.viewports[#self.viewports + 1] = v
+  return v
+end
+
+--- Closes the host's viewports and its device (with every object made with it). Idempotent.
+-- Raises the owner's busy error, leaving the host open, while another user holds the context
+-- (inside a pass); call it again later.
+function Host:close()
+  if self.closed then return end
+  for i = #self.viewports, 1, -1 do
+    const v? = self.viewports[i]
+    if v ~= nil then v:close() end
+  end
+  const dev? = self.dev
+  if dev ~= nil then dev:close() end
+  self.dev = nil
+  self.closed = true
+end
+
+-- Viewport ------------------------------------------------------------------------------------------
+
+-- One loan of a CUI Image as a render target: made together, ended together.
+local record Lease
+  const dev: gpu.Device
+  const image: draw.Image
+  const color: gpu.Texture
+  -- Ends the loan of the Image's texture handle (browser), after `color` is closed.
+  const release: function()
+  const target: gpu.Target
+end
+
+-- Never raises. Closing the lent Texture invalidates every Target made from it; the Image is
+-- destroyed by CUI when the next frame begins, so a frame already built still paints it.
+local function end_lease(l: Lease)
+  l.target:close()
+  l.color:close()
+  l.release()
+  l.image:close()
+end
+
+--- A picture rendered by a device and shown by CUI: an opaque `gpu.Target` whose color is an
+-- Image of the host's Context. Opaque black until first drawn; its alpha is 1 whatever is
+-- drawn (CUI shows exactly the stored color). Row 0 of the target is the bottom of the
+-- picture; `show` and `paint` flip it once.
+record Viewport
+  local const host: Host
+  local const depth: boolean
+  local lease: Lease?
+  -- The current lease has no picture of the app's yet.
+  local fresh: boolean
+  local closed: boolean
+  -- The pointer as the previous `show` saw it, for `Interaction.drag_*` and `released`: the
+  -- canvas id it was shown with (0: none yet), whether it held the pointer, and where.
+  local held_id: integer
+  local held: boolean
+  local held_x: float
+  local held_y: float
+end
+
+-- Image, lent texture and target, or nothing: a failure at any step undoes the earlier ones.
+local function Viewport:stage(dev: gpu.Device, width: integer, height: integer): Lease
+  const image = draw.create_target(self.host.ui, width, height)
+  local ok = false
+  defer if not ok then image:close() end
+  const color, release = lend(dev, image)
+  defer if not ok then
+    color:close()
+    release()
+  end
+  const target = dev:create_target(color, self.depth, true)
+  ok = true
+  return Lease { dev = dev, image = image, color = color, release = release, target = target }
+end
+
+--- The target to draw the picture into, `width_px` x `height_px` pixels, or nil when the host
+-- has no device now or a side is below 1. A new target is made when the size or the device
+-- changed (or the old one became unusable); it is staged completely before it replaces the
+-- current one, so when that fails (it raises) the viewport keeps the picture it had. A new
+-- target is opaque black. Call it in a frame body or between frames, never in a paint
+-- callback or inside a pass.
+function Viewport:target_for(width_px: integer, height_px: integer): gpu.Target?
+  if self.closed then fail("gpu.closed", "Viewport:target_for: viewport used after close") end
+  if width_px < 1 or height_px < 1 then return nil end
+  const dev? = self.host:device()
+  if dev == nil then return nil end
+  const current? = self.lease
+  if current ~= nil and current.dev == dev and current.target.width == width_px
+     and current.target.height == height_px and current.target:is_usable() then
+    return current.target
+  end
+  const staged = self:stage(dev, width_px, height_px)
+  self.lease = staged
+  self.fresh = true
+  if current ~= nil then end_lease(current) end
+  return staged.target
+end
+
+--- What a shown viewport reports: the canvas's rectangle of the previous frame (window
+-- points), the pixels per point, pointer state, the wheel aimed at it this frame, and whether
+-- it has the keyboard.
+--
+-- A quick click (a tap, a synthetic click) can be reported in one frame as `pressed` and
+-- `clicked` together, then `released` on the next. Drive drags from `pressed`, `drag_dx` /
+-- `drag_dy` and `released`, and clicks from `clicked`, rather than from the order of frames.
+record Interaction
+  --- Left edge (points).
+  const x: float
+  --- Top edge (points).
+  const y: float
+  --- Width (points; 0 on the canvas's first frame).
+  const w: float
+  --- Height (points).
+  const h: float
+  --- Pixels per point: the target is `w * scale` x `h * scale` pixels (rounded), and a pointer
+  -- at (`mouse_x`, `mouse_y`) is at pixel (`mouse_x * scale`, `mouse_y * scale`) of the picture,
+  -- from its top-left corner.
+  const scale: float
+  --- The pointer is over the canvas.
+  const hovered: boolean
+  --- The canvas holds the pointer (pressed on it, until release or a cancelled capture).
+  const pressed: boolean
+  --- Clicked this frame (possibly together with `pressed`; see above).
+  const clicked: boolean
+  --- The canvas let the pointer go this frame: it held it in the previous `show`, or was
+  -- clicked within this frame, and no longer holds it.
+  const released: boolean
+  --- Pointer movement since the previous `show` while the canvas holds the pointer in both
+  -- (points, +x right, +y down); 0 otherwise, including the frame of the press.
+  const drag_dx: float
+  --- See `drag_dx`.
+  const drag_dy: float
+  --- Pointer x relative to the canvas's left edge (points).
+  const mouse_x: float
+  --- Pointer y relative to the canvas's top edge (points).
+  const mouse_y: float
+  --- Horizontal wheel over the canvas this frame (lines).
+  const wheel_x: float
+  --- Vertical wheel over the canvas this frame (lines, +y up).
+  const wheel_y: float
+  --- The canvas has the keyboard (only with `focusable`).
+  const focused: boolean
+end
+
+-- What one `show` paints at the end of its frame, whatever happens to the Viewport afterwards
+-- (a resize, a second `show`, `close`), and the size it was rendered for.
+local record Shown
+  image: draw.Image?
+  -- A device renders the picture: a paint at another size asks for one more frame.
+  live: boolean
+  const scale: float
+  width_px: integer
+  height_px: integer
+end
+
+local function to_pixels(points: float, scale: float): integer
+  return math.tointeger(math.floor(points * scale + 0.5)) or 0
+end
+
+--- A canvas showing this viewport, filling the space `width` x `height` gives it (default
+-- `cui.FILL` both ways), taking the wheel over its rectangle and (with `focusable`) the
+-- keyboard.
+--
+-- `render(target)` runs in this frame body with the target to draw the picture into, sized in
+-- pixels to the canvas. With `dirty = false` it runs only when the target is new (the first
+-- size, a resize, a restored context), and again until one call succeeds: a paused scene costs
+-- nothing and never shows a blank or stale-sized picture. Nothing is rendered while the host
+-- has no device or the canvas has no area (its first frame, a collapsed pane); when the canvas
+-- then gets an area (or a new size), its paint asks for exactly one more frame. A collapsed
+-- canvas asks for none.
+--
+-- Raises (before registering the canvas) when `ui` is not the host's Context or the viewport
+-- is closed; errors of `render` propagate.
+-- @param id The canvas's identity in the current scope.
+-- @param focusable The canvas is a tab stop and takes the keyboard when clicked or tabbed to;
+--   `Interaction.focused` says when keys (`ui:key_down`, `ui:key_pressed`) are meant for the
+--   scene.
+function Viewport:show(ui: cui.Context, id: string, render: function(gpu.Target), dirty: boolean?,
+                       width: cui.Size?, height: cui.Size?, focusable: boolean?): Interaction
+  if self.closed then fail("gpu.closed", "Viewport:show: viewport used after close") end
+  if ui ~= self.host.ui then fail("gpu.device", "Viewport:show: the Context is not the viewport's host's") end
+  const keys = focusable == true
+  const shown = Shown { image = nil, live = false, scale = ui:dpi_scale(), width_px = 0, height_px = 0 }
+  const before? = self.lease
+  if before ~= nil then shown.image = before.image end
+  const canvas_id = ui:make_id(id)
+  const wheel_id = ui:make_id(id .. "#wheel")
+  const r = draw.canvas { ui = ui, id = id, width = width or cui.FILL, height = height or cui.FILL,
+    focusable = keys, component_input = keys,
+    paint = function (d: draw.DrawList, w: float, h: float)
+      d:wheel_region(wheel_id, 0.0, 0.0, w, h)
+      const img? = shown.image
+      if img ~= nil and not img:is_lost() then d:image(img, 0.0, 0.0, w, h, 0.0, 1.0, 1.0, 0.0) end
+      if shown.live then
+        const pw, ph = to_pixels(w, shown.scale), to_pixels(h, shown.scale)
+        if pw >= 1 and ph >= 1 and (pw ~= shown.width_px or ph ~= shown.height_px) then ui:request_redraw() end
+      end
+    end }
+  local wheel_x, wheel_y = 0.0, 0.0
+  const wheel? = draw.wheel_take(ui, wheel_id)
+  if wheel ~= nil then wheel_x, wheel_y = wheel.x, wheel.y end
+  local focused = false
+  if keys then
+    if r.clicked then draw.request_component_focus(ui, canvas_id) end
+    focused = draw.component_has_input(ui, canvas_id)
+  end
+  const dev? = self.host:device()
+  if dev ~= nil then
+    shown.live = true
+    const pw, ph = to_pixels(r.w, shown.scale), to_pixels(r.h, shown.scale)
+    if pw >= 1 and ph >= 1 then
+      shown.width_px = pw
+      shown.height_px = ph
+      const side = dev:limits().max_texture_size
+      const target? = self:target_for(imin(pw, side), imin(ph, side))
+      if target ~= nil then
+        const now? = self.lease
+        if now ~= nil then shown.image = now.image end
+        if self.fresh or dirty ~= false then
+          render(target)
+          self.fresh = false
+        end
+      end
+    end
+  end
+  const same = self.held_id == canvas_id
+  const was_held = same and self.held
+  local dx, dy = 0.0, 0.0
+  if was_held and r.pressed then
+    dx = r.mouse_x - self.held_x
+    dy = r.mouse_y - self.held_y
+  end
+  const released = not r.pressed and (was_held or r.clicked)
+  self.held_id = canvas_id
+  self.held = r.pressed
+  self.held_x = r.mouse_x
+  self.held_y = r.mouse_y
+  return Interaction { x = r.x, y = r.y, w = r.w, h = r.h, scale = shown.scale, hovered = r.hovered,
+                       pressed = r.pressed, clicked = r.clicked, released = released, drag_dx = dx, drag_dy = dy,
+                       mouse_x = r.mouse_x, mouse_y = r.mouse_y, wheel_x = wheel_x, wheel_y = wheel_y,
+                       focused = focused }
+end
+
+--- Gives the keyboard to the canvas `show` makes with `id` (shown `focusable`) from the next
+-- frame on: at start-up, or to hand it back after a dialog. Call it in a frame body, in the
+-- scope `show` is called in.
+function Viewport:focus(ui: cui.Context, id: string)
+  if self.closed then fail("gpu.closed", "Viewport:focus: viewport used after close") end
+  if ui ~= self.host.ui then fail("gpu.device", "Viewport:focus: the Context is not the viewport's host's") end
+  draw.request_component_focus(ui, ui:make_id(id))
+end
+
+--- Paints the current picture into a rectangle of a canvas (in a paint callback), for
+-- placements `show` does not cover (a minimap, several crops). The crop (`u0`, `v0`) ..
+-- (`u1`, `v1`) is in picture coordinates with (0, 0) at the top-left (default the whole
+-- picture); the target's bottom-up rows are flipped here. Does nothing before the first
+-- target, after `close`, or while the picture is lost.
+function Viewport:paint(d: draw.DrawList, x: float, y: float, w: float, h: float, u0: float?, v0: float?,
+                        u1: float?, v1: float?)
+  const l? = self.lease
+  if l == nil or l.image:is_lost() then return end
+  d:image(l.image, x, y, w, h, u0 or 0.0, 1.0 - (v0 or 0.0), u1 or 1.0, 1.0 - (v1 or 1.0))
+end
+
+--- Ends the lease (a picture shown earlier in this frame is still painted). Idempotent.
+function Viewport:close()
+  if self.closed then return end
+  self.closed = true
+  const l? = self.lease
+  self.lease = nil
+  if l ~= nil then end_lease(l) end
+  const list = self.host.viewports
+  for i = 1, #list do
+    if list[i] == self then
+      for j = i, #list - 1 do list[j] = list[j + 1] end
+      list[#list] = nil
+      return
+    end
+  end
+end
