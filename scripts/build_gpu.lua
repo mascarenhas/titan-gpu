@@ -5,10 +5,19 @@
 -- Commands:
 --   build        the provider: <out>/gpu.so and gpu.a (--target browser: <out>/gpu.a)
 --   lint         strict lint (every rule on, warnings and hints denied) of the provider modules
---                and the test suites
---   tests        build <out>/tests/gpu-tests (the native conformance suites on the test-only
---                surfaceless EGL host)
---   test         tests, then run them on each API of --api (arguments after -- go to the runner)
+--                and the test suites, for the host or (--target browser) the browser target
+--   tests        build the suites: natively <out>/tests/gpu-tests (the conformance suites on the
+--                test-only surfaceless EGL host); --target browser: <out>/tests/gpu-tests.mjs and
+--                gpu-grants.mjs (the same suites, plus browser-only ones, on WebGL2)
+--   test         tests, then run them: natively on each API of --api; --target browser in
+--                headless Chromium (tests/browser/run.mjs), with every manifest and then with
+--                less of them (no gpu grant, CUI's grants only, no capture grant)
+--                (arguments after -- go to the runner)
+--   gen          regenerate web/gpu-webgl.bindings.mjs and web/gpu-capture.bindings.mjs from
+--                their .d.ts with titan-dts-gen (the JavaScript only; no Titan wrapper is used)
+--   gen-check    gen into a scratch directory and fail when a committed file differs, or when
+--                the browser backend invokes a member the .d.ts does not grant (or the .d.ts
+--                grants one it never invokes)
 --   audit-linux  linux: the provider needs no GL, EGL or window-system library (NEEDED is libc,
 --                libm and libgcc_s only; no gl*/egl* symbol is imported)
 --   print-out    the output directory these options select
@@ -18,8 +27,13 @@
 --   --root DIR        output root (default build); output is <DIR>/<platform>-<profile>
 --   --output DIR      exact output directory (overrides --root)
 --   --jobs N          parallel jobs ($TITAN_JOBS, else 4)
---   --target browser  the WebAssembly provider
+--   --target browser  the WebAssembly provider and suites
 --   --api LIST        test: core, es or core,es (default core,es): GPU_TEST_API of each run
+--   --dts-gen PATH    titan-dts-gen ($TITAN_DTS_GEN, else titan-dts-gen)
+--   --node PATH       Node 26+ for the browser runner ($TITAN_NODE, else node)
+--   --chrome PATH     headless Chromium ($TITAN_CHROME)
+--   --cui-webgl FILE  CUI's generated cui-webgl.bindings.mjs, for the CUI-grants-only gate
+--                     ($GPU_CUI_WEBGL_BINDINGS, else ../titan-cui/gen/browser/ next to this tree)
 --   -v                echo every command
 --
 -- Environment: TITAN_BUILD_PROFILE (production|validation, default production);
@@ -40,9 +54,26 @@ local NATIVE_ROOTS = { "gpu" }
 local BROWSER_ROOTS = { "gpu" }
 -- Private C of the native backend (not installed; compiled into the provider).
 local NATIVE_C = { "src/gpu/gl.c" }
--- The test-only EGL host and the suites (tests/*_test.titan).
-local TEST_C = { "tests/egl_host/host.c" }
-local TEST_SUPPORT = { "egl_host", "gpu_support" }
+-- The test-only GL hosts (tests/gl_host: surfaceless EGL natively, WebGL2 in the browser) and
+-- the suites (tests/*_test.titan).
+local TEST_C = { "tests/gl_host/egl_host.c" }
+local TEST_SUPPORT = { "gl_host", "gpu_support" }
+-- The browser suites: every test module except the manifest gates, and the gates alone (run on
+-- pages composing fewer grants).
+local BROWSER_GATES = "grants_test"
+-- The generated manifests (titan-dts-gen module, declarations, committed JavaScript).
+local GEN = {
+   { module = "gpu.webgl", input = "web/gpu-webgl.d.ts", output = "web/gpu-webgl.bindings.mjs" },
+   { module = "gpu.capture", input = "web/gpu-capture.d.ts", output = "web/gpu-capture.bindings.mjs" },
+}
+-- The browser backend, whose invoked members must be exactly what GEN grants; the bounded sinks
+-- it calls invoke these methods.
+local BROWSER_BACKEND = { "src/gpu/backend.browser.titan", "src/gpu/passgl.browser.titan" }
+local SINK_METHODS = {
+   webgl_buffer_sub_data = "bufferSubData", webgl_buffer_sub_data_f32 = "bufferSubData",
+   webgl_buffer_sub_data_ptr = "bufferSubData", webgl_tex_image_2d_ptr = "texImage2D",
+   webgl_tex_sub_image_2d = "texSubImage2D", webgl_read_pixels_u8 = "readPixels",
+}
 
 local function fail(msg)
    io.stderr:write("build_gpu: ", msg, "\n")
@@ -100,7 +131,9 @@ end
 
 local function parse_args(argv)
    local o = { titanc = os.getenv("TITANC") or "titanc", root = "build", jobs = tonumber(os.getenv("TITAN_JOBS") or "") or 4,
-               apis = { "core", "es" }, extra = {} }
+               apis = { "core", "es" }, extra = {}, dts_gen = os.getenv("TITAN_DTS_GEN") or "titan-dts-gen",
+               node = os.getenv("TITAN_NODE") or "node", chrome = os.getenv("TITAN_CHROME"),
+               cui_webgl = os.getenv("GPU_CUI_WEBGL_BINDINGS") }
    local i = 1
    while i <= #argv do
       local a = argv[i]
@@ -124,12 +157,16 @@ local function parse_args(argv)
             if name ~= "core" and name ~= "es" then fail("--api takes core, es or core,es") end
             o.apis[#o.apis + 1] = name
          end
+      elseif a == "--dts-gen" then o.dts_gen = value()
+      elseif a == "--node" then o.node = value()
+      elseif a == "--chrome" then o.chrome = value()
+      elseif a == "--cui-webgl" then o.cui_webgl = value()
       elseif a == "-v" then VERBOSE = true
       elseif a:sub(1, 1) ~= "-" and not o.command then o.command = a
       else fail("unknown option " .. a) end
       i = i + 1
    end
-   if not o.command then fail("no command (build, lint, tests, test, audit-linux, print-out)") end
+   if not o.command then fail("no command (build, lint, tests, test, gen, gen-check, audit-linux, print-out)") end
    o.profile = os.getenv("TITAN_BUILD_PROFILE") or "production"
    if o.profile ~= "production" and o.profile ~= "validation" then
       fail("TITAN_BUILD_PROFILE is production or validation")
@@ -173,33 +210,195 @@ local function cmd_lint(o)
    append(argv, { "-t", ROOT .. "/src", "-I", ROOT .. "/src" })
    append(argv, o.target == "browser" and BROWSER_ROOTS or NATIVE_ROOTS)
    run(argv, o.env)
-   if o.target ~= "browser" then
-      local tests = { o.titanc }
-      append(tests, LINT)
-      append(tests, { "--test", "--test-dir", ROOT .. "/tests", "-t", ROOT .. "/src;" .. ROOT .. "/tests",
-                      "-I", ROOT .. "/src", "-I", ROOT .. "/tests" })
-      append(tests, TEST_SUPPORT)
-      run(tests, o.env)
+   local tests = { o.titanc }
+   append(tests, LINT)
+   if o.target == "browser" then append(tests, { "-T", "browser" }) end
+   append(tests, { "--test", "--test-dir", ROOT .. "/tests", "-t", ROOT .. "/src;" .. ROOT .. "/tests",
+                   "-I", ROOT .. "/src", "-I", ROOT .. "/tests" })
+   append(tests, TEST_SUPPORT)
+   run(tests, o.env)
+   io.write("lint", o.target == "browser" and " (browser)" or "", ": clean\n")
+end
+
+local function read_file(path)
+   local f = io.open(path, "rb")
+   if not f then return nil end
+   local data = f:read("a")
+   f:close()
+   return data
+end
+
+local function write_file(path, data)
+   local f = io.open(path, "wb") or fail("cannot write " .. path)
+   f:write(data)
+   f:close()
+end
+
+local function absolute(path)
+   if path:sub(1, 1) == "/" then return path end
+   return (capture({ "pwd" }):gsub("%s+$", "")) .. "/" .. path
+end
+
+-- The members gpu-webgl.d.ts and gpu-capture.d.ts grant: WebGL2RenderingContext methods and
+-- WebGLActiveInfo properties.
+local function granted_members()
+   local methods, props = {}, {}
+   for _, g in ipairs(GEN) do
+      local text = read_file(ROOT .. "/" .. g.input) or fail("missing " .. g.input)
+      for iface, body in text:gmatch("declare%s+interface%s+([%w_]+)%s*(%b{})") do
+         if iface == "WebGL2RenderingContext" then
+            for name in body:gmatch("\n%s*([%a_][%w_]*)%s*%(") do methods[name] = g.input end
+         elseif iface == "WebGLActiveInfo" then
+            for name in body:gmatch("readonly%s+([%a_][%w_]*)%s*:") do props[name] = g.input end
+         end
+      end
    end
-   io.write("lint: clean\n")
+   return methods, props
+end
+
+-- The members the browser backend reaches: invoked by name, listed in its CREATORS/DELETERS
+-- tables, called by the sinks it uses, and the WebGLActiveInfo properties it reads.
+local function used_members()
+   local methods, props = {}, {}
+   for _, path in ipairs(BROWSER_BACKEND) do
+      local text = read_file(ROOT .. "/" .. path) or fail("missing " .. path)
+      for name in text:gmatch(':invoke%(%s*"([%w_]+)"') do methods[name] = path end
+      for list in text:gmatch("local const [%u_]+: {string} = (%b{})") do
+         for name in list:gmatch('"([%w_]+)"') do methods[name] = path end
+      end
+      for sink in text:gmatch("browser%.(webgl_[%w_]+)%(") do
+         methods[SINK_METHODS[sink] or fail(path .. " calls the unlisted sink browser." .. sink)] = path
+      end
+      for name in text:gmatch(':get%(%s*"([%w_]+)"') do props[name] = path end
+   end
+   return methods, props
+end
+
+local function difference(a, b)
+   local out = {}
+   for k in pairs(a) do if not b[k] then out[#out + 1] = k end end
+   table.sort(out)
+   return out
+end
+
+local function cmd_gen(o, check)
+   local scratch = os.tmpname()
+   os.remove(scratch)
+   run({ "mkdir", scratch })
+   local stale = {}
+   for _, g in ipairs(GEN) do
+      local ok = run({ o.dts_gen, "-q", "-m", g.module, "-o", scratch, ROOT .. "/" .. g.input }, nil, true)
+      if not ok then
+         run({ "rm", "-rf", scratch })
+         fail("titan-dts-gen failed for " .. g.input)
+      end
+      local made = read_file(scratch .. "/" .. g.module:gsub("%.", "/") .. ".bindings.mjs")
+      if not made then
+         run({ "rm", "-rf", scratch })
+         fail("titan-dts-gen wrote no bindings for " .. g.input)
+      end
+      if check then
+         if read_file(ROOT .. "/" .. g.output) ~= made then stale[#stale + 1] = g.output end
+      else
+         write_file(ROOT .. "/" .. g.output, made)
+         io.write("wrote ", g.output, "\n")
+      end
+   end
+   run({ "rm", "-rf", scratch })
+   local granted, granted_props = granted_members()
+   local used, used_props = used_members()
+   local problems = {}
+   for _, m in ipairs(difference(used, granted)) do problems[#problems + 1] = "invoked, not granted: " .. m end
+   for _, m in ipairs(difference(granted, used)) do problems[#problems + 1] = "granted, never invoked: " .. m end
+   for _, p in ipairs(difference(used_props, granted_props)) do problems[#problems + 1] = "read, not granted: WebGLActiveInfo." .. p end
+   for _, p in ipairs(difference(granted_props, used_props)) do problems[#problems + 1] = "granted, never read: WebGLActiveInfo." .. p end
+   for _, path in ipairs(stale) do problems[#problems + 1] = "stale: " .. path .. " (run make gen)" end
+   if #problems > 0 then fail("gen-check:\n  " .. table.concat(problems, "\n  ")) end
+   local n = 0
+   for _ in pairs(granted) do n = n + 1 end
+   io.write(check and "gen-check: up to date; " or "gen: ", n, " WebGL2 methods granted and invoked, ",
+            "WebGLActiveInfo { ", table.concat(difference(granted_props, {}), ", "), " }\n")
 end
 
 local function test_exe(o)
    return o.out .. "/tests/gpu-tests"
 end
 
+local function suite_args(o)
+   return { "-q", "--test", "-o", o.out .. "/tests", "--tree", ROOT .. "/src;" .. ROOT .. "/tests",
+            "-I", ROOT .. "/src", "-I", ROOT .. "/tests" }
+end
+
 local function cmd_tests(o)
-   if o.target == "browser" then fail("the browser suites are not built by this command yet") end
-   local args = { "-q", "--test", "-o", o.out .. "/tests", "--tree", ROOT .. "/src;" .. ROOT .. "/tests",
-                  "-I", ROOT .. "/src", "-I", ROOT .. "/tests", "--test-dir", ROOT .. "/tests",
-                  "--exe", test_exe(o) }
+   if o.target == "browser" then
+      titanc(o, append(suite_args(o), { "--test-dir", ROOT .. "/tests", "--test-exclude", BROWSER_GATES,
+                                        "--exe", test_exe(o) .. ".mjs" }))
+      titanc(o, append(suite_args(o), { "--exe", o.out .. "/tests/gpu-grants.mjs", BROWSER_GATES }))
+      return
+   end
+   local args = append(suite_args(o), { "--test-dir", ROOT .. "/tests", "--exe", test_exe(o) })
    append(args, c_sources(NATIVE_C))
    append(args, c_sources(TEST_C))
    titanc(o, args)
 end
 
+-- Minimal JSON for the runner's plan.
+local function json(v)
+   if type(v) == "string" then
+      return '"' .. v:gsub('[%c"\\]', function (c) return ("\\u%04x"):format(c:byte()) end) .. '"'
+   end
+   local parts = {}
+   if v.array then
+      for i = 1, #v.array do parts[i] = json(v.array[i]) end
+      return "[" .. table.concat(parts, ",") .. "]"
+   end
+   local keys = {}
+   for k in pairs(v) do keys[#keys + 1] = k end
+   table.sort(keys)
+   for i, k in ipairs(keys) do parts[i] = json(k) .. ":" .. json(v[k]) end
+   return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function cui_webgl_bindings(o)
+   local path = o.cui_webgl or (ROOT .. "/../titan-cui/gen/browser/cui-webgl.bindings.mjs")
+   if not read_file(path) then
+      fail("the CUI-grants-only gate needs CUI's generated cui-webgl.bindings.mjs: none at " .. path ..
+           " (pass --cui-webgl FILE or set GPU_CUI_WEBGL_BINDINGS)")
+   end
+   return absolute(path)
+end
+
+local function browser_runs(o)
+   if not o.chrome then fail("the browser suites need Chromium: --chrome PATH or $TITAN_CHROME") end
+   local cui = cui_webgl_bindings(o)
+   local cui_dir, cui_file = cui:match("^(.*)/([^/]+)$")
+   local webgl, capture_grant = "/web/gpu-webgl.bindings.mjs", "/web/gpu-capture.bindings.mjs"
+   local function gate(name, grants, modules)
+      return { name = name, image = "/out/gpu-grants.mjs", modules = { array = modules },
+               args = { array = { "-f", "^grants_test[.]test_" .. name .. "$" } }, env = { GPU_TEST_GRANTS = grants } }
+   end
+   local plan = {
+      chrome = o.chrome,
+      mounts = { ["/"] = absolute(ROOT), ["/out/"] = absolute(o.out .. "/tests"), ["/cui/"] = cui_dir },
+      runs = { array = {
+         { name = "conformance", image = "/out/gpu-tests.mjs", modules = { array = { webgl, capture_grant } },
+           args = { array = o.extra }, env = { GPU_TEST_GRANTS = "full" } },
+         gate("without_gpu_grants", "none", {}),
+         gate("cui_grants_only", "cui", { "/cui/" .. cui_file }),
+         gate("capture_not_composed", "nocapture", { webgl }),
+      } },
+   }
+   local path = o.out .. "/tests/browser-plan.json"
+   write_file(path, json(plan) .. "\n")
+   return path
+end
+
 local function cmd_test(o)
    cmd_tests(o)
+   if o.target == "browser" then
+      if not run({ o.node, ROOT .. "/tests/browser/run.mjs", browser_runs(o) }, nil, true) then fail("tests failed") end
+      return
+   end
    local failed = false
    for _, api in ipairs(o.apis) do
       io.write("== conformance on ", api == "es" and "OpenGL ES 3" or "OpenGL 3.3 core",
@@ -236,6 +435,8 @@ if o.command == "build" then cmd_build(o)
 elseif o.command == "lint" then cmd_lint(o)
 elseif o.command == "tests" then cmd_tests(o)
 elseif o.command == "test" then cmd_test(o)
+elseif o.command == "gen" then cmd_gen(o, false)
+elseif o.command == "gen-check" then cmd_gen(o, true)
 elseif o.command == "audit-linux" then cmd_audit_linux(o)
 elseif o.command == "print-out" then io.write(o.out, "\n")
 else fail("unknown command " .. o.command) end

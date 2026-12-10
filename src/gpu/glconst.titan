@@ -1,4 +1,5 @@
--- Contributor of `gpu` (native): the OpenGL enums the native backend uses.
+-- Contributor of `gpu`: the OpenGL enums both backends use (identical in OpenGL 3.3 core,
+-- OpenGL ES 3.0 and WebGL2).
 
 local const GL_VERSION: integer = 0x1F02
 local const GL_RENDERER: integer = 0x1F01

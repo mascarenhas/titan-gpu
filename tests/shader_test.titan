@@ -1,6 +1,6 @@
 -- gpu shaders and pipelines (design §5.6, §5.7): the dialect header, whole logs, and the
 -- reflection checks that tie a program to its declaration.
-local egl = import "egl_host"
+local host = import "gl_host"
 local gpu = import "gpu"
 local s = import "gpu_support"
 local strings = import "string"
@@ -9,11 +9,11 @@ local test = import "test"
 -- Asserts `action` raises `op`, leaves no object behind, and deletes what it made.
 local function refused(dev: gpu.Device, op: string, action: function(), what: string)
   const objects = dev:live_objects()
-  const made, deleted = egl.made(), egl.deleted()
+  const made, deleted = host.made(), host.deleted()
   s.expect(op, action, what)
   test.assert(dev:live_objects() == objects, what .. ": live objects changed")
-  test.assert(egl.made() - made == egl.deleted() - deleted, what .. ": made " .. (egl.made() - made)
-    .. " GL objects, deleted " .. (egl.deleted() - deleted))
+  test.assert(host.made() - made == host.deleted() - deleted, what .. ": made " .. (host.made() - made)
+    .. " GL objects, deleted " .. (host.deleted() - deleted))
 end
 
 function test_compile_and_link_logs(_: test.Context)

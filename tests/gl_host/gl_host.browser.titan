@@ -1,0 +1,220 @@
+--- Test-only GL host for the gpu conformance suite, browser variant: the functions of
+-- `gl_host.native.titan` over one WebGL2 context of the test page, with the same names and
+-- meaning. The page (tests/browser/page.mjs) composes the custom bindings of
+-- tests/browser/gl_host.mjs: `gl_host_context`, the context, and `gl_host`, one dispatcher
+-- function for the counting, injection and state checks done in JavaScript with the context's
+-- original (uncounted) methods. The browser-only functions at the end serve the tests of
+-- `webgl_test.browser.titan`.
+local browser = import "browser"
+local gpu = import "gpu"
+
+local type BV = browser.BrowserValue
+
+--- Inject a context loss (`inject_after` action).
+const LOSE: integer = 1
+--- Inject a GL error (`inject_after` action).
+const ERROR: integer = 2
+
+--- GL_INVALID_ENUM, the error `make_error` raises.
+const INVALID_ENUM: integer = 0x0500
+--- GL_FRAMEBUFFER_UNSUPPORTED, a status for `inject_status`.
+const FRAMEBUFFER_UNSUPPORTED: integer = 0x8CDD
+--- GL_OUT_OF_MEMORY, an error for `inject_after`.
+const OUT_OF_MEMORY: integer = 0x0505
+
+local dispatcher: browser.BrowserHandle? = nil
+local gl_context: browser.BrowserHandle? = nil
+
+local function host(op: string, ...: BV): BV
+  local fn? = dispatcher
+  if fn == nil then
+    fn = browser.binding("gl_host")
+    dispatcher = fn
+  end
+  return fn:call(BV.is_string(op), ...)
+end
+
+local function int(v: BV): integer
+  return v:as_safe_int() or 0
+end
+
+local function text(v: BV): string
+  case v
+  when is_string(s) then return s
+  else
+  end
+  return ""
+end
+
+local function yes(v: BV): boolean
+  case v
+  when is_boolean(b) then return b
+  else
+  end
+  return false
+end
+
+local function n(v: integer): BV
+  return BV.is_float(v)
+end
+
+--- Whether the suite runs on OpenGL ES (always: WebGL2 speaks GLSL ES 3.00).
+function es(): boolean
+  return true
+end
+
+--- The `Device.backend` this host's devices report.
+function backend(): string
+  return "webgl2"
+end
+
+--- The page's WebGL2 context (a borrowed handle the host keeps).
+function context(): browser.BrowserHandle
+  local gl? = gl_context
+  if gl == nil then
+    gl = browser.binding("gl_host_context")
+    gl_context = gl
+  end
+  return gl
+end
+
+--- A device on the context.
+function device(owner: gpu.ContextOwner): gpu.Device
+  return gpu.open_webgl2(context(), owner)
+end
+
+--- Stands for a new context (`width` x `height` is the page's canvas): every WebGL object made
+-- since the last `open` is deleted and the state is WebGL2's initial one.
+function open(_width: integer, _height: integer)
+  host("open")
+end
+
+--- Deletes what the context holds (see `open`).
+function close()
+  host("close")
+end
+
+--- GL_VERSION | GL_RENDERER.
+function describe(): string
+  return text(host("describe"))
+end
+
+--- Counted GL calls so far.
+function calls(): integer
+  return int(host("calls"))
+end
+
+--- Counted calls of one entry point, by its native name ("glDeleteBuffers").
+function count(name: string): integer
+  return int(host("count", BV.is_string(name)))
+end
+
+--- Counted calls of the entry points whose native names start with `prefix`.
+function count_prefix(prefix: string): integer
+  return int(host("count_prefix", BV.is_string(prefix)))
+end
+
+--- Objects made so far (glGen*, glCreateProgram, glCreateShader).
+function made(): integer
+  return count_prefix("glGen") + count("glCreateProgram") + count("glCreateShader")
+end
+
+--- Objects deleted so far (glDelete*).
+function deleted(): integer
+  return count_prefix("glDelete")
+end
+
+--- The next create of `name` ("glGenTextures", "glCreateShader") makes no object.
+function inject_zero(name: string)
+  host("inject_zero", BV.is_string(name))
+end
+
+--- The next checkFramebufferStatus reports `status`.
+function inject_status(status: integer)
+  host("inject_status", n(status))
+end
+
+--- After the `nth` call of `name` from now: `LOSE` marks the context lost, `ERROR` makes the
+-- next getError report `code`.
+function inject_after(name: string, nth: integer, action: integer, code: integer)
+  host("inject_after", BV.is_string(name), n(nth), n(action), n(code))
+end
+
+--- The next call of `name` does nothing and makes getError report `code`.
+function inject_fail(name: string, code: integer)
+  host("inject_fail", BV.is_string(name), n(code))
+end
+
+--- Cancels pending injections.
+function clear_injections()
+  host("clear_injections")
+end
+
+--- Whether an injected loss happened.
+function lost(): boolean
+  return yes(host("lost"))
+end
+
+--- The host raises GL_INVALID_ENUM itself.
+function make_error()
+  host("make_error")
+end
+
+--- The host reads (and clears) the GL error flag.
+function take_error(): integer
+  return int(host("take_error"))
+end
+
+--- Dirties every item of baseline B, and more.
+function dirty()
+  host("dirty")
+end
+
+--- Binds the host's own complete framebuffer (or the default one); returns its name.
+function bind_framebuffer(own: boolean): integer
+  return int(host("bind_framebuffer", BV.is_boolean(own)))
+end
+
+--- "" when the state is baseline B for `units` texture units and `slots` uniform slots used,
+-- with `framebuffer` bound; else the deviations.
+function check_baseline(units: integer, slots: integer, framebuffer: integer): string
+  return text(host("check_baseline", n(units), n(slots), n(framebuffer)))
+end
+
+--- The pixel at (x, y from the bottom) of the framebuffer bound for reading, 0xRRGGBBAA.
+function pixel(x: integer, y: integer): integer
+  return int(host("pixel", n(x), n(y)))
+end
+
+-- Browser only ----------------------------------------------------------------------------
+
+--- The `nth` call of `name` from now (a native name, "glDepthRangef") throws a JavaScript
+-- Error, as a WebGL2 context wrapped by a failing host would.
+function throw_on(name: string, nth: integer)
+  host("throw_on", BV.is_string(name), n(nth))
+end
+
+--- WebGL objects made through the context and not deleted since the last `open`.
+function live_objects(): integer
+  return int(host("live"))
+end
+
+--- `UNMASKED_VENDOR_WEBGL | UNMASKED_RENDERER_WEBGL` (WEBGL_debug_renderer_info).
+function unmasked(): string
+  return text(host("unmasked"))
+end
+
+--- Loses the context for real (WEBGL_lose_context).
+function lose_context()
+  host("lose_context")
+end
+
+--- Asks for the lost context back (WEBGL_lose_context); it returns asynchronously.
+function restore_context()
+  host("restore_context")
+end
+
+--- `isContextLost()`.
+function context_lost(): boolean
+  return yes(host("context_lost"))
+end

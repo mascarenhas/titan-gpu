@@ -1,0 +1,112 @@
+-- Browser manifest gates (design §5.10, B6): what gpu can do when the page composes less than
+-- `gpu-webgl.bindings.mjs` + `gpu-capture.bindings.mjs`. Each test runs on its own page
+-- (scripts/build_gpu.lua selects it with a filter and sets GPU_TEST_GRANTS):
+--
+--   none        no gpu grant at all (reflection on, nothing granted)
+--   cui         only CUI's cui-webgl.bindings.mjs, which grants many of gpu's methods
+--   nocapture   gpu-webgl.bindings.mjs without gpu-capture.bindings.mjs
+local gpu = import "gpu"
+local host = import "gl_host"
+local internal = import "gpu.titan"
+local os = import "os"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+local function needs(grants: string)
+  test.assert(os.getenv("GPU_TEST_GRANTS") == grants, "run with GPU_TEST_GRANTS=" .. grants .. " (make browser-test)")
+end
+
+-- What `action` raises, as text ("" when it returns).
+local function failure_of(action: function()): string
+  local got = ""
+  do
+    action()
+  catch
+    if error is gpu.Error then
+      got = (error as gpu.Error):text()
+    elseif error is string then
+      got = error as string
+    else
+      got = "a value that is neither a gpu.Error nor a string"
+    end
+  end
+  return got
+end
+
+local function mentions(text: string, what: string): boolean
+  return strings.find(text, what, 1, true) ~= nil
+end
+
+-- Without gpu's manifest the device cannot even open; the owner is released.
+function test_without_gpu_grants(context: test.Context)
+  needs("none")
+  s.retire_current()
+  host.open(s.SIZE, s.SIZE)
+  const owner = gpu.host_context(true)
+  const refused = failure_of(function () host.device(owner) end)
+  context:log("open_webgl2 without grants: " .. refused)
+  test.assert(refused ~= "" and mentions(refused, "getParameter"), "open_webgl2 is refused: " .. refused)
+  const _, ticket = owner:gl_acquire("check")
+  test.assert(ticket >= 1, "the refused open released the owner")
+  owner:gl_release(ticket)
+  owner:retire()
+end
+
+-- B6: CUI's grants overlap gpu's (getParameter, createTexture, bindFramebuffer...), but not
+-- createFramebuffer: the first factory that needs it is refused and rolls back, and the
+-- context keeps working for what the page did grant.
+function test_cui_grants_only(context: test.Context)
+  needs("cui")
+  local _, dev = s.fresh(true)
+  const made, deleted = host.made(), host.deleted()
+  const live = host.live_objects()
+  const refused = failure_of(function () dev:create_texture(4, 4) end)
+  context:log("create_texture with CUI's grants only: " .. refused)
+  test.assert(mentions(refused, "createFramebuffer"), "createFramebuffer is refused: " .. refused)
+  test.assert(host.count("glGenFramebuffers") == 0, "createFramebuffer never ran")
+  test.assert(host.made() - made == host.deleted() - deleted, "the texture made first was deleted again")
+  test.assert(host.live_objects() == live and dev:live_objects() == 0, "nothing is left of the factory")
+  test.assert(dev.be.handles == 0, "the rollback closed every handle")
+  test.assert(mentions(failure_of(function () dev:create_sampler() end), "createSampler"), "createSampler is refused")
+  -- What CUI grants still works on the same device and context (createBuffer, bufferData,
+  -- deleteBuffer); bufferSubData it does not grant: refused, the device stays live.
+  const buf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  test.assert(mentions(failure_of(function () buf:write(0, "abcdefghijklmnop") end), "bufferSubData"),
+              "bufferSubData is refused")
+  test.assert(dev:is_live(), "the device is still live")
+  buf:close()
+  test.assert(dev:take_error() == 0, "no GL error is pending")
+  -- No pass or readback ran, so the pack store keeps the fresh context's alignment of 4 (only
+  -- passes and readbacks set B's pack state); everything else is B.
+  const state = host.check_baseline(0, 0, 0)
+  test.assert(state == "PACK_ALIGNMENT=4 (want 1); ", "baseline after the refusals: " .. state)
+  dev:close()
+  test.assert(dev.be.handles == 0, "Device:close closed every handle")
+end
+
+-- Readback is its own opt-in: without gpu-capture.bindings.mjs, read_pixels is refused, the
+-- framebuffer binding is restored, and the device keeps drawing.
+function test_capture_not_composed(context: test.Context)
+  needs("nocapture")
+  local _, dev = s.fresh(true)
+  const pipeline = s.paint_pipeline(dev)
+  const green = s.paint(dev, 0.0, 1.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 4, 4)
+  s.fill(dev, target, pipeline, green)
+  const refused = failure_of(function () dev:read_pixels(target) end)
+  context:log("read_pixels without the capture grant: " .. refused)
+  test.assert(mentions(refused, "readPixels"), "readPixels is refused: " .. refused)
+  test.assert(host.check_baseline(0, 0, 0) == "", "baseline after the refusal: " .. host.check_baseline(0, 0, 0))
+  test.assert(dev:is_live(), "the device is still live")
+  -- It still draws: into the page's framebuffer, read back by the host itself.
+  dev:screen_pass(s.SIZE, s.SIZE, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, green)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
+  test.assert(host.pixel(5, 5) == 0x00FF00FF, "the device draws after the refusal")
+  test.assert(dev:take_error() == 0, "no GL error is pending")
+  dev:close()
+  test.assert(dev.be.handles == 0, "Device:close closed every handle")
+end

@@ -1,6 +1,6 @@
 -- gpu validity (design §5.3, B5): every rule violation raises before any GL call for it, and
 -- the context stays usable afterwards.
-local egl = import "egl_host"
+local host = import "gl_host"
 local gpu = import "gpu"
 local s = import "gpu_support"
 local strings = import "string"
@@ -8,16 +8,16 @@ local test = import "test"
 
 -- The calls `action` makes.
 local function gl_calls(action: function()): integer
-  const before = egl.calls()
+  const before = host.calls()
   action()
-  return egl.calls() - before
+  return host.calls() - before
 end
 
 -- Raises `op` and makes no GL call.
 local function rejects(op: string, action: function(), what: string)
-  const before = egl.calls()
+  const before = host.calls()
   s.expect(op, action, what)
-  test.assert(egl.calls() == before, what .. ": GL calls were made before the check")
+  test.assert(host.calls() == before, what .. ": GL calls were made before the check")
 end
 
 local const POS_VS: string = [[
@@ -60,7 +60,7 @@ function test_exclusive_sections(_: test.Context)
   local owner, dev = s.fresh(true)
   const k = kit(dev)
   const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
-  const other = gpu.open_gl(egl.loader(), owner)
+  const other = host.device(owner)
   dev:pass(k.target, function (p)
     rejects("gpu.busy", function () dev:pass(k.target, function (_) end) end, "pass in a pass")
     rejects("gpu.busy", function () other:pass(other:create_target(other:create_texture(2, 2)), function (_) end) end,
@@ -87,7 +87,7 @@ function test_objects_belong(_: test.Context)
   local owner, dev = s.fresh(true)
   const k = kit(dev)
   const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
-  const other = gpu.open_gl(egl.loader(), owner)
+  const other = host.device(owner)
   const foreign_buffer = other:create_buffer(gpu.BUFFER_VERTEX, 24)
   const foreign_texture = other:create_texture(2, 2)
   const sampler = dev:create_sampler()
@@ -196,11 +196,16 @@ function test_index_buffers(_: test.Context)
   local _, dev = s.fresh(true)
   const k = kit(dev)
   const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
-  const fills = egl.count("glBufferSubData")
+  const fills = host.count("glBufferSubData")
   const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, 1024)
-  test.assert(egl.count("glBufferSubData") == fills, "vertex buffers are not filled at creation")
+  test.assert(host.count("glBufferSubData") == fills, "vertex buffers are not filled at creation")
   const index = dev:create_buffer(gpu.BUFFER_INDEX, 300000)
-  test.assert(egl.count("glBufferSubData") - fills >= 5, "index buffers are zero-filled at creation (in blocks)")
+  if host.backend() == "webgl2" then
+    -- WebGL2 zero-initializes every buffer's storage itself: no fill call is needed.
+    test.assert(host.count("glBufferSubData") == fills, "WebGL2 index buffers need no fill")
+  else
+    test.assert(host.count("glBufferSubData") - fills >= 5, "index buffers are zero-filled at creation (in blocks)")
+  end
   vbuf:close()
   index:close()
   const small = dev:create_buffer(gpu.BUFFER_INDEX, 24)
@@ -232,7 +237,7 @@ function test_index_buffers(_: test.Context)
   -- A write that fails (injected GL error on the owned channel) does not raise the bound.
   const big = gpu.indices(1)
   big:set(0, 1000)
-  egl.inject_fail("glBufferSubData", egl.OUT_OF_MEMORY)
+  host.inject_fail("glBufferSubData", host.OUT_OF_MEMORY)
   s.expect("gpu.gl_error", function () small:write_indices(0, big) end, "failed index write")
   dev:pass(k.target, function (p)
     p:set_pipeline(k.pipeline)
@@ -295,14 +300,14 @@ function test_liveness_and_deferred_close(_: test.Context)
   const doomed_pipeline = dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT },
                                                 vertices = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2) }) }
   const objects = dev:live_objects()
-  const deletes = egl.deleted()
+  const deletes = host.deleted()
   dev:pass(k.target, function (p)
     p:set_pipeline(doomed_pipeline)
     p:set_vertices(doomed_vertices)
     p:set_uniforms(0, doomed_uniforms)
     p:draw(0, 3)
     doomed_uniforms:close()
-    test.assert(egl.deleted() == deletes, "a close inside a pass waits for its end")
+    test.assert(host.deleted() == deletes, "a close inside a pass waits for its end")
     rejects("gpu.closed", function () p:draw(0, 3) end, "uniform buffer closed after binding")
     p:set_uniforms(0, blue)
     doomed_vertices:close()
@@ -318,7 +323,7 @@ function test_liveness_and_deferred_close(_: test.Context)
     k.target:close()
     rejects("gpu.closed", function () p:draw(0, 3) end, "target closed inside its pass")
   end)
-  test.assert(egl.deleted() - deletes == 5, "the deferred deletes ran at the pass end (2 buffers, program, vertex array, framebuffer)")
+  test.assert(host.deleted() - deletes == 5, "the deferred deletes ran at the pass end (2 buffers, program, vertex array, framebuffer)")
   test.assert(dev:live_objects() == objects - 4, "live objects")
   rejects("gpu.closed", function () dev:pass(k.target, function (_) end) end, "closed target")
   rejects("gpu.closed", function () doomed_vertices:write(0, "abcd") end, "closed buffer")

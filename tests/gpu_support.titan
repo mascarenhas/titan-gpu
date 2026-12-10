@@ -1,6 +1,6 @@
---- Shared fixtures of the gpu conformance suites: a fresh EGL context per test, its owner and
+--- Shared fixtures of the gpu conformance suites: a fresh GL context per test, its owner and
 -- device, expected-error checks, pixel access and a few standard shaders.
-local egl = import "egl_host"
+local host = import "gl_host"
 local gpu = import "gpu"
 local strings = import "string"
 local test = import "test"
@@ -20,11 +20,11 @@ end
 --- A new context (the previous one retired, then destroyed), its owner and a device on it.
 function fresh(owns_errors: boolean?): (gpu.HostContext, gpu.Device)
   retire_current()
-  egl.open(SIZE, SIZE)
+  host.open(SIZE, SIZE)
   const owner = gpu.host_context(owns_errors)
   current = owner
-  const dev = gpu.open_gl(egl.loader(), owner)
-  test.assert(dev.es == egl.es(), "the device's dialect differs from the context's")
+  const dev = host.device(owner)
+  test.assert(dev.es == host.es(), "the device's dialect differs from the context's")
   test.assert(dev:is_live(), "a new device is not live")
   return owner, dev
 end

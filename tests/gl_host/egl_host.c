@@ -1,5 +1,5 @@
 /* Test-only surfaceless EGL host for the gpu conformance suite (see host.h). */
-#include "egl_host/host.h"
+#include "gl_host/egl_host.h"
 #include "gpu/gl.h"
 
 #include <dlfcn.h>

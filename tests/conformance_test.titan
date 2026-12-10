@@ -1,5 +1,5 @@
--- gpu conformance: what passes draw, checked against computed bytes on the EGL host.
-local egl = import "egl_host"
+-- gpu conformance: what passes draw, checked against computed bytes on the test GL host (native EGL or browser WebGL2).
+local host = import "gl_host"
 local gpu = import "gpu"
 local math = import "math"
 local s = import "gpu_support"
@@ -13,8 +13,8 @@ end
 function test_open_describe(context: test.Context)
   local _, dev = s.fresh()
   context:log("device: " .. dev:describe() .. (dev.es and " [GLSL ES 3.00]" or " [GLSL 3.30 core]"))
-  test.assert(dev.backend == "opengl", "backend")
-  test.assert(strings.find(dev:describe(), egl.describe(), 1, true) == 1, "describe matches the context")
+  test.assert(dev.backend == host.backend(), "backend")
+  test.assert(strings.find(dev:describe(), host.describe(), 1, true) == 1, "describe matches the context")
   const lim = dev:limits()
   test.assert(lim.max_texture_size >= 2048 and lim.max_texture_size <= 16384, "max_texture_size")
   test.assert(lim.uniform_alignment >= 1 and lim.uniform_alignment <= 256, "uniform_alignment")
@@ -495,7 +495,7 @@ end
 -- The host's own framebuffer: screen_pass draws into it and leaves it bound.
 function test_screen_pass(_: test.Context)
   local _, dev = s.fresh()
-  const fbo = egl.bind_framebuffer(true)
+  const fbo = host.bind_framebuffer(true)
   const pipeline = s.paint_pipeline(dev)
   const green = s.paint(dev, 0.0, 1.0, 0.0, 1.0)
   dev:screen_pass(64, 64, function (p)
@@ -504,8 +504,8 @@ function test_screen_pass(_: test.Context)
     p:set_viewport(0, 0, 32, 32)
     p:draw(0, 3)
   end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
-  test.assert(egl.check_baseline(0, 1, fbo) == "", "screen_pass leaves the host's framebuffer")
-  test.assert(egl.pixel(5, 5) == 0x00FF00FF, "drawn into the host's framebuffer")
-  test.assert(egl.pixel(50, 50) == 0x0000FFFF, "cleared")
-  egl.bind_framebuffer(false)
+  test.assert(host.check_baseline(0, 1, fbo) == "", "screen_pass leaves the host's framebuffer")
+  test.assert(host.pixel(5, 5) == 0x00FF00FF, "drawn into the host's framebuffer")
+  test.assert(host.pixel(50, 50) == 0x0000FFFF, "cleared")
+  host.bind_framebuffer(false)
 end

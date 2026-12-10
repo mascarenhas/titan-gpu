@@ -1,7 +1,9 @@
---- Test-only surfaceless EGL host for the gpu conformance suite (see host.h): a desktop OpenGL
--- 3.3 core or OpenGL ES 3.0 context with no window system, a counting loader, failure
--- injection and baseline checks. `GPU_TEST_API=es` selects OpenGL ES; anything else, core.
-foreign import "egl_host/host.h"
+--- Test-only GL host for the gpu conformance suite, native variant (see egl_host.h): a
+-- surfaceless EGL desktop OpenGL 3.3 core or OpenGL ES 3.0 context with no window system, a
+-- counting loader, failure injection and baseline checks. `GPU_TEST_API=es` selects OpenGL ES;
+-- anything else, core. `gl_host.browser.titan` offers the same functions over WebGL2.
+foreign import "gl_host/egl_host.h"
+local gpu = import "gpu"
 local os = import "os"
 
 --- Inject a context loss (`inject_after` action).
@@ -21,6 +23,16 @@ function es(): boolean
   return os.getenv("GPU_TEST_API") == "es"
 end
 
+--- The `Device.backend` this host's devices report.
+function backend(): string
+  return "opengl"
+end
+
+--- A device on the current context (through the counting loader).
+function device(owner: gpu.ContextOwner): gpu.Device
+  return gpu.open_gl(ffi.host_proc, owner)
+end
+
 --- Makes a new context current (the previous one is destroyed), `width` x `height`.
 function open(width: integer, height: integer)
   local api = 0
@@ -37,11 +49,6 @@ end
 --- GL_VERSION | GL_RENDERER.
 function describe(): string
   return ffi.host_describe() as string
-end
-
---- The counting loader for `gpu.open_gl`.
-function loader(): foreign function (const *char): *void
-  return ffi.host_proc
 end
 
 --- Counted GL calls so far.

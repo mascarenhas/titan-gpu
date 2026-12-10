@@ -1,0 +1,556 @@
+-- Contributor of `gpu` (browser): the WebGL2 backend.
+--
+-- It implements the BACKEND CONTRACT stated in `backend.native.titan` over a borrowed
+-- `WebGL2RenderingContext`, through `titan.browser` reflection by member name: every member it
+-- invokes is granted by the generated manifest `web/gpu-webgl.bindings.mjs` (readback by
+-- `web/gpu-capture.bindings.mjs`), bulk data goes through the bounded zero-copy sinks
+-- (`webgl_buffer_sub_data*`, `webgl_tex_*`, `webgl_read_pixels_u8`), and there is no custom
+-- Wasm import and no authored JavaScript.
+--
+-- Every GL object is a `browser.BrowserHandle` the backend owns from its create call until
+-- `be_delete` (a GL delete, then the handle is closed) or `be_release` (the handle is closed
+-- with no GL call: a dead epoch). `Backend.handles` counts the handles the backend holds, so
+-- tests can check the balance. A JavaScript exception thrown by a WebGL2 call (a host wrapper,
+-- a lost grant) is raised as `gpu.gl_error`, its thrown value released at once.
+local browser = import "browser"
+
+local type Handle = browser.BrowserHandle
+local type BV = browser.BrowserValue
+
+-- WebGL2 enums only this backend uses (the shared ones are in glconst.titan).
+local const GL_UNPACK_FLIP_Y_WEBGL: integer = 0x9240
+local const GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL: integer = 0x9241
+local const GL_UNIFORM_BLOCK_DATA_SIZE: integer = 0x8A40
+local const GL_UNSIGNED_INT: integer = 0x1405
+
+local record Backend
+  -- Borrowed from the context's owner (the App's presenter, the host page), never closed here.
+  const gl: browser.BrowserHandle
+  -- BrowserHandles the backend holds now (GL objects and transient values).
+  handles: integer
+end
+
+local const V_NIL: BV = BV.is_nil()
+local const V_TRUE: BV = BV.is_boolean(true)
+local const V_FALSE: BV = BV.is_boolean(false)
+
+-- One shared immutable BrowserValue per GL enum, so state calls allocate no argument for them.
+local const ENUMS: {integer: BV} = {}
+
+local function e(v: integer): BV
+  const got? = ENUMS[v]
+  if got ~= nil then return got end
+  const made = BV.is_float(v)
+  ENUMS[v] = made
+  return made
+end
+
+local function num(v: integer): BV
+  return BV.is_float(v)
+end
+
+local function flag(b: boolean): BV
+  if b then return V_TRUE end
+  return V_FALSE
+end
+
+local function obj(h: Handle?): BV
+  if h == nil then return V_NIL end
+  return BV.is_handle(h)
+end
+
+-- What a JavaScript exception thrown by a WebGL2 call becomes; everything else is unchanged.
+local function webgl_failure(op: string, err: value): value
+  if err is browser.BrowserError then
+    const thrown = err as browser.BrowserError
+    const message = thrown.message
+    thrown:close()
+    return new_error("gpu.gl_error", "WebGL2 " .. op .. " threw: " .. message)
+  end
+  return err
+end
+
+-- Releases a value the backend has no use for (a handle where none was expected).
+local function discard(v: BV)
+  case v
+  when is_handle(h) then h:close()
+  else
+  end
+end
+
+local function int_of(v: BV): integer
+  const n? = v:as_safe_int()
+  if n ~= nil then return n end
+  discard(v)
+  return 0
+end
+
+local function text_of(v: BV): string
+  case v
+  when is_string(s) then return s
+  else
+    discard(v)
+  end
+  return ""
+end
+
+local function truth(v: BV): boolean
+  case v
+  when is_boolean(b) then return b
+  else
+    discard(v)
+  end
+  return false
+end
+
+-- A handle the backend now owns (nil: the call made no object).
+local function take(be: Backend, v: BV): Handle?
+  case v
+  when is_handle(h) then
+    be.handles = be.handles + 1
+    return h
+  when is_nil() then return nil
+  else
+  end
+  raise new_error("gpu.gl_error", "WebGL2 returned a value where an object was expected")
+end
+
+local function drop(be: Backend, h: Handle)
+  h:close()
+  be.handles = be.handles - 1
+end
+
+-- Raises gpu.lost when the context is lost: from a real loss until the owner hears of it,
+-- WebGL2 calls do nothing and object creation hands out dead objects (or null).
+local function check_lost(be: Backend, op: string)
+  if truth(be.gl:invoke("isContextLost")) then
+    raise new_error("gpu.lost", op .. ": the WebGL2 context is lost")
+  end
+end
+
+-- The object a create call made, now owned (nil: none). An object of a lost context is
+-- released at once (no GL call) and the factory raises gpu.lost.
+local function created(be: Backend, v: BV, op: string): Handle?
+  const h? = take(be, v)
+  if truth(be.gl:invoke("isContextLost")) then
+    if h ~= nil then drop(be, h) end
+    raise new_error("gpu.lost", op .. ": the WebGL2 context is lost")
+  end
+  return h
+end
+
+local function int_parameter(be: Backend, pname: integer): integer
+  return int_of(be.gl:invoke("getParameter", e(pname)))
+end
+
+--- A device on a WebGL2 context (in the browser).
+-- @param gl The `WebGL2RenderingContext`, borrowed: the context's owner keeps it, and the page
+--   composes `gpu-webgl.bindings.mjs` (and `gpu-capture.bindings.mjs` for `read_pixels`).
+-- @param owner The context's owner: it says whether its objects are alive and who may use it.
+function open_webgl2(gl: browser.BrowserHandle, owner: ContextOwner): Device
+  const epoch, ticket = owner:gl_acquire("gpu.open_webgl2")
+  defer owner:gl_release(ticket)
+  const be = Backend { gl = gl, handles = 0 }
+  const version = text_of(gl:invoke("getParameter", e(GL_VERSION)))
+  if strings.sub(version, 1, 9) ~= "WebGL 2.0" then
+    fail("gpu.unsupported", "open_webgl2: needs a WebGL2 context, the context is '" .. version .. "'")
+  end
+  const renderer = text_of(gl:invoke("getParameter", e(GL_RENDERER)))
+  const texture_side = int_parameter(be, GL_MAX_TEXTURE_SIZE)
+  const renderbuffer_side = int_parameter(be, GL_MAX_RENDERBUFFER_SIZE)
+  local alignment = int_parameter(be, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+  if alignment < 1 then alignment = 256 end
+  const block_size = int_parameter(be, GL_MAX_UNIFORM_BLOCK_SIZE)
+  const vertex_blocks = int_parameter(be, GL_MAX_VERTEX_UNIFORM_BLOCKS)
+  const fragment_blocks = int_parameter(be, GL_MAX_FRAGMENT_UNIFORM_BLOCKS)
+  const bindings = int_parameter(be, GL_MAX_UNIFORM_BUFFER_BINDINGS)
+  const units = int_parameter(be, GL_MAX_TEXTURE_IMAGE_UNITS)
+  const attribs = int_parameter(be, GL_MAX_VERTEX_ATTRIBS)
+  const caps = Limits { max_texture_size = imin(imin(texture_side, renderbuffer_side), MAX_SIDE),
+                        uniform_alignment = alignment,
+                        max_uniform_block_size = imin(block_size, MAX_BLOCK_SIZE),
+                        max_uniform_slots = imin(imin(vertex_blocks, fragment_blocks), imin(bindings, MAX_SLOTS)),
+                        max_sampler_slots = imin(units, MAX_SLOTS),
+                        max_vertex_attributes = imin(attribs, MAX_ATTRIBUTES),
+                        max_vertex_stride = MAX_STRIDE }
+  return new_device(be, owner, epoch, "webgl2", true, caps, version .. " | " .. renderer)
+catch
+  raise webgl_failure("open_webgl2", error)
+end
+
+-- Indexed by KIND_* + 1.
+local const CREATORS: {string} = { "createTexture", "createBuffer", "createVertexArray", "createFramebuffer",
+                                   "createRenderbuffer", "createSampler", "createProgram" }
+local const DELETERS: {string} = { "deleteTexture", "deleteBuffer", "deleteVertexArray", "deleteFramebuffer",
+                                   "deleteRenderbuffer", "deleteSampler", "deleteProgram", "deleteShader" }
+
+local function be_create(be: Backend, kind: integer): Handle?
+  return created(be, be.gl:invoke(CREATORS[kind + 1]), CREATORS[kind + 1])
+catch
+  raise webgl_failure(CREATORS[kind + 1], error)
+end
+
+local function be_create_shader(be: Backend, stage: integer): Handle?
+  local s = GL_VERTEX_SHADER
+  if stage == STAGE_FRAGMENT then s = GL_FRAGMENT_SHADER end
+  return created(be, be.gl:invoke("createShader", e(s)), "createShader")
+catch
+  raise webgl_failure("createShader", error)
+end
+
+local function be_delete(be: Backend, kind: integer, h: Handle)
+  defer drop(be, h)
+  be.gl:invoke(DELETERS[kind + 1], BV.is_handle(h))
+catch
+  raise webgl_failure(DELETERS[kind + 1], error)
+end
+
+local function be_release(be: Backend, h: Handle)
+  drop(be, h)
+end
+
+local function be_reset(be: Backend)
+  const gl = be.gl
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), V_NIL)
+  gl:invoke("activeTexture", e(GL_TEXTURE0))
+  gl:invoke("bindTexture", e(GL_TEXTURE_2D), V_NIL)
+  gl:invoke("bindBuffer", e(GL_COPY_WRITE_BUFFER), V_NIL)
+  -- Index buffers are filled on the default vertex array (B: vertex array 0, no index buffer).
+  gl:invoke("bindVertexArray", V_NIL)
+  gl:invoke("bindBuffer", e(GL_ELEMENT_ARRAY_BUFFER), V_NIL)
+  gl:invoke("useProgram", V_NIL)
+catch
+  raise webgl_failure("reset", error)
+end
+
+local function be_error(be: Backend): integer
+  return int_of(be.gl:invoke("getError"))
+catch
+  raise webgl_failure("getError", error)
+end
+
+-- Client byte layout, set before every transfer: the baseline values (WebGL2 adds flip-Y and
+-- premultiplication), so nothing needs restoring afterwards.
+local function unpack_reset(gl: Handle)
+  gl:invoke("bindBuffer", e(GL_PIXEL_UNPACK_BUFFER), V_NIL)
+  gl:invoke("pixelStorei", e(GL_UNPACK_ALIGNMENT), e(1))
+  gl:invoke("pixelStorei", e(GL_UNPACK_ROW_LENGTH), e(0))
+  gl:invoke("pixelStorei", e(GL_UNPACK_SKIP_ROWS), e(0))
+  gl:invoke("pixelStorei", e(GL_UNPACK_SKIP_PIXELS), e(0))
+  gl:invoke("pixelStorei", e(GL_UNPACK_FLIP_Y_WEBGL), V_FALSE)
+  gl:invoke("pixelStorei", e(GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL), V_FALSE)
+end
+
+local function pack_reset(gl: Handle)
+  gl:invoke("bindBuffer", e(GL_PIXEL_PACK_BUFFER), V_NIL)
+  gl:invoke("pixelStorei", e(GL_PACK_ALIGNMENT), e(1))
+  gl:invoke("pixelStorei", e(GL_PACK_ROW_LENGTH), e(0))
+  gl:invoke("pixelStorei", e(GL_PACK_SKIP_ROWS), e(0))
+  gl:invoke("pixelStorei", e(GL_PACK_SKIP_PIXELS), e(0))
+end
+
+-- Buffers are filled through the copy-write binding, which is not vertex-array state. WebGL2
+-- types a buffer by its first binding and never lets an index buffer change type, so index
+-- buffers are bound as such, on the default vertex array (B's), and unbound again.
+local function upload_target(be: Backend, kind: integer, h: Handle): integer
+  if kind == BUFFER_INDEX then
+    be.gl:invoke("bindVertexArray", V_NIL)
+    be.gl:invoke("bindBuffer", e(GL_ELEMENT_ARRAY_BUFFER), BV.is_handle(h))
+    return GL_ELEMENT_ARRAY_BUFFER
+  end
+  be.gl:invoke("bindBuffer", e(GL_COPY_WRITE_BUFFER), BV.is_handle(h))
+  return GL_COPY_WRITE_BUFFER
+end
+
+-- WebGL2 zero-initializes every buffer's storage, so `zero` needs no fill here.
+local function be_buffer_storage(be: Backend, kind: integer, h: Handle, size: integer, dynamic: boolean,
+                                 _zero: boolean)
+  local usage = GL_STATIC_DRAW
+  if dynamic then usage = GL_DYNAMIC_DRAW end
+  const target = upload_target(be, kind, h)
+  be.gl:invoke("bufferData", e(target), num(size), e(usage))
+  be.gl:invoke("bindBuffer", e(target), V_NIL)
+catch
+  raise webgl_failure("bufferData", error)
+end
+
+local function be_buffer_write(be: Backend, kind: integer, h: Handle, offset: integer, bytes: string)
+  const target = upload_target(be, kind, h)
+  browser.webgl_buffer_sub_data(be.gl, target, offset, bytes)
+  be.gl:invoke("bindBuffer", e(target), V_NIL)
+catch
+  raise webgl_failure("bufferSubData", error)
+end
+
+local function be_buffer_write_floats(be: Backend, kind: integer, h: Handle, offset: integer, data: owned float[],
+                                      first: integer, count: integer)
+  const target = upload_target(be, kind, h)
+  browser.webgl_buffer_sub_data_f32(be.gl, target, offset, data, first, count)
+  be.gl:invoke("bindBuffer", e(target), V_NIL)
+catch
+  raise webgl_failure("bufferSubData", error)
+end
+
+-- No bounded 32-bit sink exists: the pointer form, over a range `Buffer:write_indices`
+-- checked against the array (R-8, R-13).
+local function be_buffer_write_indices(be: Backend, kind: integer, h: Handle, offset: integer,
+                                       data: owned unsigned int[], first: integer, count: integer)
+  const base: foreign *unsigned int = data
+  const target = upload_target(be, kind, h)
+  browser.webgl_buffer_sub_data_ptr(be.gl, target, offset, base + first, count * 4)
+  be.gl:invoke("bindBuffer", e(target), V_NIL)
+catch
+  raise webgl_failure("bufferSubData", error)
+end
+
+local function formats_of(format: integer): (integer, integer)
+  if format == FORMAT_R8 then return GL_R8, GL_RED end
+  if format == FORMAT_RGBA8_SRGB then return GL_SRGB8_ALPHA8, GL_RGBA end
+  return GL_RGBA8, GL_RGBA
+end
+
+local function be_texture_storage(be: Backend, h: Handle, format: integer, w: integer, hgt: integer, pixels: string?)
+  const gl = be.gl
+  const internal, layout = formats_of(format)
+  const target = e(GL_TEXTURE_2D)
+  gl:invoke("activeTexture", e(GL_TEXTURE0))
+  gl:invoke("bindTexture", target, BV.is_handle(h))
+  gl:invoke("texParameteri", target, e(GL_TEXTURE_MIN_FILTER), e(GL_LINEAR))
+  gl:invoke("texParameteri", target, e(GL_TEXTURE_MAG_FILTER), e(GL_LINEAR))
+  gl:invoke("texParameteri", target, e(GL_TEXTURE_WRAP_S), e(GL_WRAPS[WRAP_CLAMP]))
+  gl:invoke("texParameteri", target, e(GL_TEXTURE_WRAP_T), e(GL_WRAPS[WRAP_CLAMP]))
+  gl:invoke("texParameteri", target, e(GL_TEXTURE_MAX_LEVEL), e(0))
+  unpack_reset(gl)
+  if pixels ~= nil then
+    browser.webgl_tex_image_2d_ptr(gl, GL_TEXTURE_2D, 0, internal, w, hgt, layout, GL_UNSIGNED_BYTE, pixels, #pixels)
+  else
+    browser.webgl_tex_image_2d_ptr(gl, GL_TEXTURE_2D, 0, internal, w, hgt, layout, GL_UNSIGNED_BYTE, nil, 0)
+  end
+  gl:invoke("bindTexture", target, V_NIL)
+catch
+  raise webgl_failure("texImage2D", error)
+end
+
+local function be_texture_write(be: Backend, h: Handle, format: integer, x: integer, y: integer, w: integer,
+                                hgt: integer, pixels: string)
+  const gl = be.gl
+  const _, layout = formats_of(format)
+  gl:invoke("activeTexture", e(GL_TEXTURE0))
+  gl:invoke("bindTexture", e(GL_TEXTURE_2D), BV.is_handle(h))
+  unpack_reset(gl)
+  browser.webgl_tex_sub_image_2d(gl, GL_TEXTURE_2D, 0, x, y, w, hgt, layout, GL_UNSIGNED_BYTE, pixels)
+  gl:invoke("bindTexture", e(GL_TEXTURE_2D), V_NIL)
+catch
+  raise webgl_failure("texSubImage2D", error)
+end
+
+-- Clears the bound framebuffer's color with every channel written.
+local function clear_color(gl: Handle, r: float, g: float, b: float, a: float)
+  gl:invoke("disable", e(GL_SCISSOR_TEST))
+  gl:invoke("disable", e(GL_RASTERIZER_DISCARD))
+  gl:invoke("colorMask", V_TRUE, V_TRUE, V_TRUE, V_TRUE)
+  gl:invoke("clearColor", BV.is_float(r), BV.is_float(g), BV.is_float(b), BV.is_float(a))
+  gl:invoke("clear", e(GL_COLOR_BUFFER_BIT))
+end
+
+local function be_texture_clear(be: Backend, fbo: Handle, tex: Handle, r: float, g: float, b: float,
+                                a: float): integer
+  const gl = be.gl
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
+  gl:invoke("framebufferTexture2D", e(GL_FRAMEBUFFER), e(GL_COLOR_ATTACHMENT0), e(GL_TEXTURE_2D), BV.is_handle(tex),
+            e(0))
+  const status = int_of(gl:invoke("checkFramebufferStatus", e(GL_FRAMEBUFFER)))
+  if status == GL_FRAMEBUFFER_COMPLETE then clear_color(gl, r, g, b, a) end
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
+  return status
+catch
+  raise webgl_failure("clear", error)
+end
+
+local function be_sampler_params(be: Backend, h: Handle, filter: integer, wrap_u: integer, wrap_v: integer)
+  const gl = be.gl
+  const s = BV.is_handle(h)
+  gl:invoke("samplerParameteri", s, e(GL_TEXTURE_MIN_FILTER), e(GL_FILTERS[filter]))
+  gl:invoke("samplerParameteri", s, e(GL_TEXTURE_MAG_FILTER), e(GL_FILTERS[filter]))
+  gl:invoke("samplerParameteri", s, e(GL_TEXTURE_WRAP_S), e(GL_WRAPS[wrap_u]))
+  gl:invoke("samplerParameteri", s, e(GL_TEXTURE_WRAP_T), e(GL_WRAPS[wrap_v]))
+catch
+  raise webgl_failure("samplerParameteri", error)
+end
+
+local function log_or_note(log: string): string
+  if #log == 0 then return "(the driver gave no log)" end
+  return log
+end
+
+-- WebGL2 hands the info log over whole.
+local function be_shader_compile(be: Backend, h: Handle, source: string): string?
+  const gl = be.gl
+  const s = BV.is_handle(h)
+  gl:invoke("shaderSource", s, BV.is_string(source))
+  gl:invoke("compileShader", s)
+  if truth(gl:invoke("getShaderParameter", s, e(GL_COMPILE_STATUS))) then return nil end
+  return log_or_note(text_of(gl:invoke("getShaderInfoLog", s)))
+catch
+  raise webgl_failure("compileShader", error)
+end
+
+local function be_program_link(be: Backend, program: Handle, vs: Handle, fs: Handle, names: {string}): string?
+  const gl = be.gl
+  const p = BV.is_handle(program)
+  const v = BV.is_handle(vs)
+  const f = BV.is_handle(fs)
+  gl:invoke("attachShader", p, v)
+  gl:invoke("attachShader", p, f)
+  for i = 1, #names do gl:invoke("bindAttribLocation", p, num(i - 1), BV.is_string(names[i])) end
+  gl:invoke("linkProgram", p)
+  gl:invoke("detachShader", p, v)
+  gl:invoke("detachShader", p, f)
+  if truth(gl:invoke("getProgramParameter", p, e(GL_LINK_STATUS))) then return nil end
+  return log_or_note(text_of(gl:invoke("getProgramInfoLog", p)))
+catch
+  raise webgl_failure("linkProgram", error)
+end
+
+-- One WebGLActiveInfo: name, GL type and array size (B6 grants exactly these three).
+local function active_info(be: Backend, v: BV, op: string): (string, integer, integer)
+  const info? = take(be, v)
+  if info == nil then
+    check_lost(be, op)
+    raise new_error("gpu.gl_error", op .. ": WebGL2 described no variable")
+  end
+  defer drop(be, info)
+  return text_of(info:get("name")), int_of(info:get("type")), int_of(info:get("size"))
+end
+
+local function be_program_attributes(be: Backend, program: Handle): ({string}, {integer})
+  const gl = be.gl
+  const p = BV.is_handle(program)
+  const count = int_of(gl:invoke("getProgramParameter", p, e(GL_ACTIVE_ATTRIBUTES)))
+  const names: {string} = {}
+  const types: {integer} = {}
+  for i = 0, count - 1 do
+    const name, gl_type, _ = active_info(be, gl:invoke("getActiveAttrib", p, num(i)), "getActiveAttrib")
+    names[#names + 1] = name
+    types[#types + 1] = gl_type
+  end
+  return names, types
+catch
+  raise webgl_failure("getActiveAttrib", error)
+end
+
+local function be_program_blocks(be: Backend, program: Handle): ({string}, {integer})
+  const gl = be.gl
+  const p = BV.is_handle(program)
+  const count = int_of(gl:invoke("getProgramParameter", p, e(GL_ACTIVE_UNIFORM_BLOCKS)))
+  const names: {string} = {}
+  const sizes: {integer} = {}
+  for i = 0, count - 1 do
+    const index = num(i)
+    names[#names + 1] = text_of(gl:invoke("getActiveUniformBlockName", p, index))
+    sizes[#sizes + 1] = int_of(gl:invoke("getActiveUniformBlockParameter", p, index, e(GL_UNIFORM_BLOCK_DATA_SIZE)))
+  end
+  return names, sizes
+catch
+  raise webgl_failure("getActiveUniformBlockParameter", error)
+end
+
+-- A uniform in a named block has no location; one outside every block has one. The block
+-- index is reported as 0 for the first kind (the contract only distinguishes -1).
+local function be_program_uniforms(be: Backend, program: Handle): ({string}, {integer}, {integer}, {integer})
+  const gl = be.gl
+  const p = BV.is_handle(program)
+  const count = int_of(gl:invoke("getProgramParameter", p, e(GL_ACTIVE_UNIFORMS)))
+  const names: {string} = {}
+  const types: {integer} = {}
+  const sizes: {integer} = {}
+  const blocks: {integer} = {}
+  for i = 0, count - 1 do
+    const name, gl_type, size = active_info(be, gl:invoke("getActiveUniform", p, num(i)), "getActiveUniform")
+    names[#names + 1] = name
+    types[#types + 1] = gl_type
+    sizes[#sizes + 1] = size
+    const location? = take(be, gl:invoke("getUniformLocation", p, BV.is_string(name)))
+    if location ~= nil then
+      drop(be, location)
+      blocks[#blocks + 1] = -1
+    else
+      blocks[#blocks + 1] = 0
+    end
+  end
+  return names, types, sizes, blocks
+catch
+  raise webgl_failure("getActiveUniform", error)
+end
+
+local function be_program_bind(be: Backend, program: Handle, block_indices: {integer}, samplers: const {string})
+  const gl = be.gl
+  const p = BV.is_handle(program)
+  for i = 1, #block_indices do gl:invoke("uniformBlockBinding", p, num(block_indices[i]), num(i - 1)) end
+  if #samplers == 0 then return end
+  gl:invoke("useProgram", p)
+  for i = 1, #samplers do
+    const location? = take(be, gl:invoke("getUniformLocation", p, BV.is_string(samplers[i])))
+    if location ~= nil then
+      defer drop(be, location)
+      gl:invoke("uniform1i", BV.is_handle(location), num(i - 1))
+    end
+  end
+  gl:invoke("useProgram", V_NIL)
+catch
+  raise webgl_failure("uniformBlockBinding", error)
+end
+
+local function be_target_attach(be: Backend, fbo: Handle, color: Handle, depth_stencil: Handle?, w: integer,
+                                hgt: integer): integer
+  const gl = be.gl
+  const framebuffer = e(GL_FRAMEBUFFER)
+  gl:invoke("bindFramebuffer", framebuffer, BV.is_handle(fbo))
+  gl:invoke("framebufferTexture2D", framebuffer, e(GL_COLOR_ATTACHMENT0), e(GL_TEXTURE_2D), BV.is_handle(color),
+            e(0))
+  if depth_stencil ~= nil then
+    const rb = BV.is_handle(depth_stencil)
+    gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), rb)
+    gl:invoke("renderbufferStorage", e(GL_RENDERBUFFER), e(GL_DEPTH24_STENCIL8), num(w), num(hgt))
+    gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), V_NIL)
+    gl:invoke("framebufferRenderbuffer", framebuffer, e(GL_DEPTH_STENCIL_ATTACHMENT), e(GL_RENDERBUFFER), rb)
+  end
+  const status = int_of(gl:invoke("checkFramebufferStatus", framebuffer))
+  gl:invoke("bindFramebuffer", framebuffer, V_NIL)
+  if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
+  return status
+catch
+  raise webgl_failure("framebufferTexture2D", error)
+end
+
+local function be_target_clear(be: Backend, fbo: Handle, r: float, g: float, b: float, a: float)
+  const gl = be.gl
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
+  clear_color(gl, r, g, b, a)
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+catch
+  raise webgl_failure("clear", error)
+end
+
+-- The framebuffer binding is restored also when readPixels is refused (no capture grant).
+local function be_read_pixels(be: Backend, fbo: Handle, w: integer, hgt: integer): string
+  const gl = be.gl
+  const stride = w * 4
+  const buf: owned unsigned char[] = foreign unsigned char.new_array(stride * hgt)
+  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
+  defer gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  pack_reset(gl)
+  browser.webgl_read_pixels_u8(gl, 0, 0, w, hgt, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+  -- WebGL2 reads rows bottom to top; the contract returns them top to bottom.
+  const base: foreign *unsigned char = buf
+  const rows = strings.writer()
+  for row = hgt - 1, 0, -1 do
+    const p = (base + row * stride) as foreign *char
+    rows:write(p as string(stride))
+  end
+  return rows:drain()
+catch
+  raise webgl_failure("readPixels", error)
+end

@@ -1,0 +1,214 @@
+-- Contributor of `gpu` (browser): pass-time WebGL2 state (B_gpu_enter, draws, B_gpu_exit).
+
+-- The capabilities B keeps off; a pass turns every one of them off before it draws.
+local function disable_all(gl: Handle)
+  gl:invoke("disable", e(GL_SCISSOR_TEST))
+  gl:invoke("disable", e(GL_BLEND))
+  gl:invoke("disable", e(GL_DEPTH_TEST))
+  gl:invoke("disable", e(GL_CULL_FACE))
+  gl:invoke("disable", e(GL_STENCIL_TEST))
+  gl:invoke("disable", e(GL_RASTERIZER_DISCARD))
+  gl:invoke("disable", e(GL_SAMPLE_COVERAGE))
+  gl:invoke("disable", e(GL_SAMPLE_ALPHA_TO_COVERAGE))
+  gl:invoke("disable", e(GL_POLYGON_OFFSET_FILL))
+end
+
+local function be_pass_begin(be: Backend, fbo: Handle?, w: integer, hgt: integer, opaque: boolean, clear: Color?,
+                             clear_depth: boolean, clear_stencil: integer?)
+  const gl = be.gl
+  if fbo ~= nil then gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo)) end
+  gl:invoke("viewport", e(0), e(0), num(w), num(hgt))
+  disable_all(gl)
+  gl:invoke("depthRange", e(0), e(1))
+  gl:invoke("colorMask", V_TRUE, V_TRUE, V_TRUE, flag(not opaque))
+  gl:invoke("depthMask", V_TRUE)
+  gl:invoke("stencilMask", e(0xFF))
+  local mask = 0
+  if clear ~= nil then
+    gl:invoke("clearColor", BV.is_float(clear.r), BV.is_float(clear.g), BV.is_float(clear.b), BV.is_float(clear.a))
+    mask = mask | GL_COLOR_BUFFER_BIT
+  end
+  if clear_depth then
+    gl:invoke("clearDepth", e(1))
+    mask = mask | GL_DEPTH_BUFFER_BIT
+  end
+  if clear_stencil ~= nil then
+    gl:invoke("clearStencil", e(clear_stencil))
+    mask = mask | GL_STENCIL_BUFFER_BIT
+  end
+  if mask ~= 0 then gl:invoke("clear", e(mask)) end
+catch
+  raise webgl_failure("pass begin", error)
+end
+
+local function be_set_pipeline(be: Backend, p: Pipeline, opaque: boolean, stencil_ref: integer)
+  const gl = be.gl
+  gl:invoke("useProgram", BV.is_handle(p.program.handle))
+  gl:invoke("bindVertexArray", BV.is_handle(p.vao.handle))
+  const b = p.blend
+  if b.enabled then
+    gl:invoke("enable", e(GL_BLEND))
+    const eq = e(GL_EQUATIONS[b.equation])
+    gl:invoke("blendEquationSeparate", eq, eq)
+    gl:invoke("blendFuncSeparate", e(GL_FACTORS[b.src_color]), e(GL_FACTORS[b.dst_color]), e(GL_FACTORS[b.src_alpha]),
+              e(GL_FACTORS[b.dst_alpha]))
+  else
+    gl:invoke("disable", e(GL_BLEND))
+  end
+  if p.depth_test then
+    gl:invoke("enable", e(GL_DEPTH_TEST))
+    gl:invoke("depthFunc", e(GL_COMPARES[p.depth_compare]))
+  else
+    gl:invoke("disable", e(GL_DEPTH_TEST))
+  end
+  gl:invoke("depthMask", flag(p.depth_write))
+  if p.cull == CULL_NONE then
+    gl:invoke("disable", e(GL_CULL_FACE))
+  else
+    gl:invoke("enable", e(GL_CULL_FACE))
+    gl:invoke("frontFace", e(GL_CCW))
+    if p.cull == CULL_FRONT then gl:invoke("cullFace", e(GL_FRONT)) else gl:invoke("cullFace", e(GL_BACK)) end
+  end
+  const s? = p.stencil
+  if s ~= nil then
+    gl:invoke("enable", e(GL_STENCIL_TEST))
+    gl:invoke("stencilFunc", e(GL_COMPARES[s.compare]), e(stencil_ref), e(s.read_mask))
+    gl:invoke("stencilOp", e(GL_STENCIL_OPS[s.fail_op]), e(GL_STENCIL_OPS[s.depth_fail_op]),
+              e(GL_STENCIL_OPS[s.pass_op]))
+    gl:invoke("stencilMask", e(s.write_mask))
+  else
+    gl:invoke("disable", e(GL_STENCIL_TEST))
+    gl:invoke("stencilMask", e(0xFF))
+  end
+  if p.color_write then
+    gl:invoke("colorMask", V_TRUE, V_TRUE, V_TRUE, flag(not opaque))
+  else
+    gl:invoke("colorMask", V_FALSE, V_FALSE, V_FALSE, V_FALSE)
+  end
+catch
+  raise webgl_failure("set_pipeline", error)
+end
+
+local function be_set_vertices(be: Backend, buffer: Handle, layout: VertexLayout, first_location: integer,
+                               offset: integer, divisor: integer)
+  const gl = be.gl
+  const attrs = layout.attributes
+  const stride = e(layout.stride)
+  gl:invoke("bindBuffer", e(GL_ARRAY_BUFFER), BV.is_handle(buffer))
+  for i = 1, #attrs do
+    const a = attrs[i]
+    const location = e(first_location + i - 1)
+    gl:invoke("enableVertexAttribArray", location)
+    if a.format == ATTR_UBYTE4_NORM then
+      gl:invoke("vertexAttribPointer", location, e(4), e(GL_UNSIGNED_BYTE), V_TRUE, stride, num(offset + a.offset))
+    else
+      gl:invoke("vertexAttribPointer", location, e(a.format), e(GL_FLOAT), V_FALSE, stride, num(offset + a.offset))
+    end
+    gl:invoke("vertexAttribDivisor", location, e(divisor))
+  end
+  gl:invoke("bindBuffer", e(GL_ARRAY_BUFFER), V_NIL)
+catch
+  raise webgl_failure("vertexAttribPointer", error)
+end
+
+local function be_set_indices(be: Backend, buffer: Handle)
+  be.gl:invoke("bindBuffer", e(GL_ELEMENT_ARRAY_BUFFER), BV.is_handle(buffer))
+catch
+  raise webgl_failure("bindBuffer", error)
+end
+
+local function be_set_uniforms(be: Backend, slot: integer, buffer: Handle, offset: integer, size: integer,
+                               whole: boolean)
+  if whole then
+    be.gl:invoke("bindBufferBase", e(GL_UNIFORM_BUFFER), e(slot), BV.is_handle(buffer))
+  else
+    be.gl:invoke("bindBufferRange", e(GL_UNIFORM_BUFFER), e(slot), BV.is_handle(buffer), num(offset), num(size))
+  end
+catch
+  raise webgl_failure("bindBufferRange", error)
+end
+
+local function be_set_texture(be: Backend, unit: integer, texture: Handle, sampler: Handle)
+  const gl = be.gl
+  gl:invoke("activeTexture", e(GL_TEXTURE0 + unit))
+  gl:invoke("bindTexture", e(GL_TEXTURE_2D), BV.is_handle(texture))
+  gl:invoke("bindSampler", e(unit), BV.is_handle(sampler))
+  gl:invoke("activeTexture", e(GL_TEXTURE0))
+catch
+  raise webgl_failure("bindTexture", error)
+end
+
+local function be_set_viewport(be: Backend, x: integer, y: integer, w: integer, hgt: integer)
+  be.gl:invoke("viewport", num(x), num(y), num(w), num(hgt))
+catch
+  raise webgl_failure("viewport", error)
+end
+
+local function be_set_scissor(be: Backend, x: integer, y: integer, w: integer, hgt: integer)
+  const gl = be.gl
+  if w == 0 or hgt == 0 then
+    gl:invoke("disable", e(GL_SCISSOR_TEST))
+  else
+    gl:invoke("enable", e(GL_SCISSOR_TEST))
+    gl:invoke("scissor", num(x), num(y), num(w), num(hgt))
+  end
+catch
+  raise webgl_failure("scissor", error)
+end
+
+local function be_set_stencil_reference(be: Backend, s: Stencil, ref: integer)
+  be.gl:invoke("stencilFunc", e(GL_COMPARES[s.compare]), e(ref), e(s.read_mask))
+catch
+  raise webgl_failure("stencilFunc", error)
+end
+
+local function be_draw(be: Backend, topology: integer, first: integer, count: integer, instances: integer)
+  if instances ~= 1 then
+    be.gl:invoke("drawArraysInstanced", e(GL_MODES[topology]), num(first), num(count), num(instances))
+  else
+    be.gl:invoke("drawArrays", e(GL_MODES[topology]), num(first), num(count))
+  end
+catch
+  raise webgl_failure("drawArrays", error)
+end
+
+local function be_draw_indexed(be: Backend, topology: integer, first: integer, count: integer, instances: integer)
+  if instances ~= 1 then
+    be.gl:invoke("drawElementsInstanced", e(GL_MODES[topology]), num(count), e(GL_UNSIGNED_INT), num(first * 4),
+                 num(instances))
+  else
+    be.gl:invoke("drawElements", e(GL_MODES[topology]), num(count), e(GL_UNSIGNED_INT), num(first * 4))
+  end
+catch
+  raise webgl_failure("drawElements", error)
+end
+
+-- B_gpu_exit: everything a pass may have changed, back to the baseline (WebGL2 adds flip-Y and
+-- premultiplication off, depth range (0, 1) and clear depth 1).
+local function be_pass_end(be: Backend, units: integer, slots: integer, screen: boolean)
+  const gl = be.gl
+  for unit = units - 1, 0, -1 do
+    gl:invoke("activeTexture", e(GL_TEXTURE0 + unit))
+    gl:invoke("bindTexture", e(GL_TEXTURE_2D), V_NIL)
+    gl:invoke("bindSampler", e(unit), V_NIL)
+  end
+  gl:invoke("activeTexture", e(GL_TEXTURE0))
+  for slot = 0, slots - 1 do gl:invoke("bindBufferBase", e(GL_UNIFORM_BUFFER), e(slot), V_NIL) end
+  gl:invoke("bindVertexArray", V_NIL)
+  -- The default vertex array's index binding is B's.
+  gl:invoke("bindBuffer", e(GL_ELEMENT_ARRAY_BUFFER), V_NIL)
+  gl:invoke("useProgram", V_NIL)
+  gl:invoke("bindBuffer", e(GL_ARRAY_BUFFER), V_NIL)
+  gl:invoke("bindBuffer", e(GL_UNIFORM_BUFFER), V_NIL)
+  unpack_reset(gl)
+  pack_reset(gl)
+  disable_all(gl)
+  gl:invoke("colorMask", V_TRUE, V_TRUE, V_TRUE, V_TRUE)
+  gl:invoke("depthMask", V_TRUE)
+  gl:invoke("stencilMask", e(0xFF))
+  gl:invoke("depthRange", e(0), e(1))
+  gl:invoke("clearDepth", e(1))
+  if not screen then gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL) end
+catch
+  raise webgl_failure("pass end", error)
+end

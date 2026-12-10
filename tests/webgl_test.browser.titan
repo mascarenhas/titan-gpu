@@ -1,0 +1,218 @@
+-- Browser-only gpu tests (WebGL2 in Chromium): the context the suite runs on, BrowserHandle
+-- balance (B1/B2), a restore failure after a successful pass body (B2: `gpu.poisoned`), a
+-- JavaScript exception inside a factory, and a real WEBGL_lose_context loss and restore.
+local gpu = import "gpu"
+local host = import "gl_host"
+local internal = import "gpu.titan"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+
+-- BrowserHandles the device's backend holds (GL objects and transient values).
+local function handles(dev: gpu.Device): integer
+  return dev.be.handles
+end
+
+-- A small workload over every object kind and every reflection path; returns the target.
+local function workload(dev: gpu.Device): gpu.Target
+  const shader = dev:create_shader([[
+in vec2 pos;
+in vec4 tint;
+out vec4 v_tint;
+void main() { v_tint = tint; gl_Position = vec4(pos, 0.0, 1.0); }
+]], [[
+uniform sampler2D image;
+layout(std140) uniform Paint { vec4 color; };
+in vec4 v_tint;
+out vec4 o;
+void main() { o = texture(image, vec2(0.5)) * v_tint + color; }
+]])
+  defer shader:close()
+  const layout = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2), gpu.attr("tint", gpu.ATTR_UBYTE4_NORM) })
+  const pipeline = dev:create_pipeline { shader = shader, vertices = layout, uniform_blocks = { s.PAINT },
+                                         samplers = { "image" }, blend = gpu.BLEND_ALPHA }
+  const vertices = dev:create_buffer(gpu.BUFFER_VERTEX, 36)
+  vertices:write(0, strings.pack("<ffBBBBffBBBBffBBBB", -1.0, -1.0, 255, 255, 255, 255, 3.0, -1.0, 255, 255, 255, 255,
+                                 -1.0, 3.0, 255, 255, 255, 255))
+  const idx = gpu.indices(3)
+  idx:set3(0, 0, 1, 2)
+  const index = dev:create_buffer(gpu.BUFFER_INDEX, 12)
+  index:write_indices(0, idx)
+  const tex = dev:create_texture(2, 2, s.texels(4, 0, 0, 255, 255))
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST)
+  const color = s.paint(dev, 0.0, 0.0, 0.0, 0.0)
+  const target = dev:create_target(dev:create_texture(4, 4), true, true)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_vertices(vertices)
+    p:set_indices(index)
+    p:set_uniforms(0, color)
+    p:set_texture(0, tex, sampler)
+    p:draw_indexed(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0), true, 0)
+  return target
+end
+
+function test_webgl2_context(context: test.Context)
+  local _, dev = s.fresh()
+  context:log("device: " .. dev:describe() .. " | unmasked: " .. host.unmasked())
+  test.assert(dev.backend == "webgl2" and dev.es, "a WebGL2 device speaks GLSL ES 3.00")
+  test.assert(strings.find(dev:describe(), "WebGL 2.0", 1, true) == 1, "describe starts with GL_VERSION")
+  test.assert(handles(dev) == 0, "an open device holds no handle")
+end
+
+-- B1/B2: every BrowserHandle the backend takes is closed again, by Device:close, by factory
+-- rollbacks and by deferred deletes; the WebGL objects are deleted with them.
+function test_handle_balance(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const live = host.live_objects()
+  const target = workload(dev)
+  s.expect_pixel(dev:read_pixels(target), 4, 1, 1, 0, 0, 255, 255, "the workload drew")
+  test.assert(handles(dev) == host.live_objects() - live, "one handle per live WebGL object, none left over: " ..
+              handles(dev) .. " handles, " .. (host.live_objects() - live) .. " objects")
+  -- Failed factories leave the count where it was.
+  const color = dev:create_texture(2, 2)
+  const before = handles(dev)
+  host.inject_zero("glGenRenderbuffers")
+  s.expect("gpu.gl_error", function () dev:create_target(color, true) end, "renderbuffer denied")
+  host.inject_status(host.FRAMEBUFFER_UNSUPPORTED)
+  s.expect("gpu.framebuffer", function () dev:create_target(color, true) end, "incomplete")
+  s.expect("gpu.shader", function () dev:create_shader(s.FULLSCREEN_VS, "not GLSL") end, "compile error")
+  const paint = dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS)
+  s.expect("gpu.shader", function () dev:create_pipeline { shader = paint } end, "undeclared block")
+  s.expect("gpu.shader", function () dev:create_pipeline { shader = paint, uniform_blocks = { s.PAINT }, samplers = { "x" } }
+  end, "declared sampler the shader does not read")
+  paint:close()
+  test.assert(handles(dev) == before, "failed factories closed what they took: " .. (handles(dev) - before))
+  -- A deferred delete keeps its handle until the next section deletes it.
+  const buf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const held = handles(dev)
+  const _, ticket = owner:gl_acquire("host")
+  buf:close()
+  owner:gl_release(ticket)
+  test.assert(handles(dev) == held, "a waiting delete still holds its handle")
+  dev:create_sampler():close()
+  test.assert(handles(dev) == held - 1, "the next section deleted it and closed the handle")
+  dev:close()
+  test.assert(handles(dev) == 0, "Device:close closed every handle: " .. handles(dev))
+  test.assert(host.live_objects() == live, "Device:close deleted every WebGL object")
+  test.assert(host.check_baseline(1, 1, 0) == "", "baseline after the workload: " .. host.check_baseline(1, 1, 0))
+end
+
+-- B2: the pass body succeeded and restoring the baseline throws: the device is poisoned and
+-- the pass raises; a body error keeps precedence over the failed restore.
+function test_restore_failure_poisons(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 4, 4)
+  local drew = false
+  const outcome = s.error_of(function ()
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      p:set_uniforms(0, red)
+      p:draw(0, 3)
+      drew = true
+      -- B_gpu_exit's depthRange(0, 1) throws; the body itself returns normally.
+      host.throw_on("glDepthRangef", 1)
+    end)
+  end)
+  test.assert(drew, "the body ran to its end")
+  test.assert(outcome == "gpu.poisoned", "a failed restore after a good body: " .. outcome)
+  test.assert(not dev:is_live(), "a poisoned device is not live")
+  s.expect("gpu.poisoned", function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end, "factory after poison")
+  s.expect("gpu.poisoned", function () dev:pass(target, function (_) end) end, "pass after poison")
+  s.expect("gpu.poisoned", function () dev:read_pixels(target) end, "readback after poison")
+  s.expect("gpu.poisoned", function () red:write(0, strings.rep("x", 16)) end, "write after poison")
+  const _, ticket = owner:gl_acquire("check")
+  test.assert(ticket >= 1, "the poisoning pass released the context")
+  owner:gl_release(ticket)
+  -- A body error survives a restore failure (and still poisons, silently).
+  const second = host.device(owner)
+  const t2 = s.plain_target(second, 2, 2)
+  local got = ""
+  do
+    second:pass(t2, function (_)
+      host.throw_on("glDepthRangef", 1)
+      raise "body failure"
+    end)
+  catch
+    if error is string then got = error as string end
+  end
+  test.assert(got == "body failure", "the body's error wins over the failed restore: " .. got)
+  test.assert(not second:is_live(), "the failed restore still poisoned the device")
+  -- Poisoned devices close normally: every handle and WebGL object goes.
+  second:close()
+  dev:close()
+  test.assert(handles(dev) == 0 and handles(second) == 0, "closing poisoned devices closed their handles")
+end
+
+-- A JavaScript exception thrown by a WebGL2 call in the middle of a factory: gpu.gl_error,
+-- rollback, no handle left behind.
+function test_exception_inside_factory(_: test.Context)
+  local _, dev = s.fresh(true)
+  const live = host.live_objects()
+  const made, deleted = host.made(), host.deleted()
+  const shader = dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS)
+  const before = handles(dev)
+  host.throw_on("glGetActiveUniform", 1)
+  const msg = s.message_of(function () dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT } } end)
+  test.assert(strings.find(msg, "getActiveUniform", 1, true) ~= nil, "the error names the call: " .. msg)
+  s.expect("gpu.gl_error", function ()
+    host.throw_on("glTexImage2D", 1)
+    dev:create_texture(4, 4)
+  end, "texImage2D throws")
+  test.assert(handles(dev) == before, "the failed factories closed their handles")
+  shader:close()
+  test.assert(host.made() - made == host.deleted() - deleted, "every WebGL object made was deleted")
+  test.assert(host.live_objects() == live, "no WebGL object left")
+  const fine = s.paint_pipeline(dev)
+  fine:close()
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end
+
+-- A real loss (WEBGL_lose_context): gpu.lost as soon as an object is missing, then CPU-only
+-- closes with every handle released, and a clean device after the restore.
+function test_context_loss_and_restore(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const target = workload(dev)
+  const vertices = dev:create_buffer(gpu.BUFFER_VERTEX, 64)
+  const sampler = dev:create_sampler()
+  test.assert(handles(dev) > 0, "the workload holds handles")
+  host.lose_context()
+  test.assert(host.context_lost(), "the context is lost")
+  -- Before the host has handled the loss, a factory finds no object and asks the context.
+  s.expect("gpu.lost", function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end, "factory on a lost context")
+  -- The host handles the loss (webglcontextlost): every device of the owner is dead.
+  owner:retire()
+  const calls = host.calls()
+  s.expect("gpu.lost", function () dev:create_texture(2, 2) end, "factory after the loss")
+  s.expect("gpu.lost", function () vertices:write(0, strings.rep("x", 16)) end, "write after the loss")
+  s.expect("gpu.lost", function () dev:pass(target, function (_) end) end, "pass after the loss")
+  s.expect("gpu.lost", function () dev:read_pixels(target) end, "readback after the loss")
+  test.assert(not target:is_usable() and not dev:is_live(), "dead objects")
+  vertices:close()
+  sampler:close()
+  target:close()
+  target.color:close()
+  dev:close()
+  test.assert(host.calls() == calls, "dead objects made " .. (host.calls() - calls) .. " GL calls")
+  test.assert(handles(dev) == 0, "every handle of the dead device was released: " .. handles(dev))
+  host.restore_context()
+  local tries = 0
+  while host.context_lost() and tries < 500 do
+    timer.sleep(10)
+    tries = tries + 1
+  end
+  test.assert(not host.context_lost(), "the context came back")
+  -- A new owner epoch and device on the restored context draw correctly.
+  local _, fresh = s.fresh(true)
+  const pipeline = s.paint_pipeline(fresh)
+  const t = s.plain_target(fresh, 4, 4)
+  s.fill(fresh, t, pipeline, s.paint(fresh, 0.0, 1.0, 0.0, 1.0))
+  s.expect_pixel(fresh:read_pixels(t), 4, 1, 1, 0, 255, 0, 255, "the restored context draws")
+  test.assert(fresh:take_error() == 0, "a GL error is pending")
+  fresh:close()
+  test.assert(handles(fresh) == 0, "the new device closed its handles")
+end
