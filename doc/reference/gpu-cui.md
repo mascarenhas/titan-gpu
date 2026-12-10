@@ -110,7 +110,7 @@ end
 Per-frame layout and input state returned by `Viewport:show`:
 
 - `x`, `y`, `w`, `h`: canvas rectangle from the previous layout pass in window points (`w` and `h` are `0.0` on the canvas's very first frame).
-- `scale`: pixels per point (`ui:dpi_scale()`). The target pixel size is `round(w * scale)` x `round(h * scale)`, and `(mouse_x * scale, mouse_y * scale)` maps pointer coordinates to target pixels from the top-left corner.
+- `scale`: pixels per point (`ui:dpi_scale()`). While unclamped, the target pixel size is `round(w * scale)` x `round(h * scale)` and `(mouse_x * scale, mouse_y * scale)` maps pointer coordinates to target pixels from the top-left corner; if either dimension exceeds `Device:limits().max_texture_size`, the target is clamped to that limit, so derive exact pixel coordinates with `(mouse_x * target.width / w, mouse_y * target.height / h)` when huge canvases are possible.
 - `hovered`: pointer is currently over the canvas.
 - `pressed`: canvas holds pointer capture (from press until release or cancellation).
 - `clicked`: canvas was clicked this frame. A quick tap or synthetic click can report `pressed == true` and `clicked == true` in the **same frame**, followed by `released == true` on the next frame; drive drags from `pressed`, `drag_dx`/`drag_dy`, and `released`, and discrete clicks from `clicked`.

@@ -203,6 +203,10 @@ record Stats
   faded: integer
   light_points: integer
   level: integer
+  dropped_quads: integer
+  dropped_light_vertices: integer
+  dropped_glows: integer
+  dropped_lines: integer
 end
 
 -- A light's visibility polygon, kept between frames (static lights) or remade (the lantern).
@@ -323,7 +327,8 @@ function new(dev: gpu.Device, cat: atlas.Catalog, pixels: atlas.Pixels, world: m
     glow_data = gpu.floats(MAX_GLOWS * 6 * GLOW_FLOATS), line_data = gpu.floats(MAX_LINE_VERTICES * LINE_FLOATS),
     scratch = sight.scratch(), fans = {}, lantern = Fan { points = {}, count = 0 }, left_spans = {}, right_spans = {},
     splits = {}, closed = false,
-    stats = Stats { draw_calls = 0, quads = 0, floors = 0, pieces = 0, faded = 0, light_points = 0, level = 1 } }
+    stats = Stats { draw_calls = 0, quads = 0, floors = 0, pieces = 0, faded = 0, light_points = 0, level = 1,
+                    dropped_quads = 0, dropped_light_vertices = 0, dropped_glows = 0, dropped_lines = 0 } }
   for _, l in iteration.ipairs(world.lights) do
     const f = Fan { points = {}, count = 0 }
     f.count = sight.polygon(r.scratch, world.sight, l.x, l.y, l.radius, f.points)
@@ -372,6 +377,7 @@ end
 local record Batch
   local const data: gpu.Floats
   quads: integer
+  dropped: integer
 end
 
 local function Batch:vertex(i: integer, x: float, y: float, u: float, v: float, gx: float, gy: float, a: float)
@@ -384,7 +390,10 @@ end
 local function Batch:quad(x0: float, y0: float, x1: float, y1: float, u0: float, v0: float, u1: float, v1: float,
                           g1x: float, g1y: float, g2x: float, g2y: float, g3x: float, g3y: float, g4x: float,
                           g4y: float, a: float)
-  if self.quads >= MAX_QUADS then return end
+  if self.quads >= MAX_QUADS then
+    self.dropped = self.dropped + 1
+    return
+  end
   const i = self.quads * 4 * SPRITE_FLOATS
   self:vertex(i, x0, y0, u0, v0, g1x, g1y, a)
   self:vertex(i + SPRITE_FLOATS, x1, y0, u1, v0, g2x, g2y, a)
@@ -527,7 +536,9 @@ end
 
 local function Renderer:fan(f: Fan, lx: float, ly: float, r: float, g: float, b: float, radius: float,
                             nv: integer, ni: integer): (integer, integer)
-  if f.count < 2 or nv + f.count + 1 > MAX_LIGHT_VERTICES or ni + f.count * 3 > MAX_LIGHT_INDICES then
+  if f.count < 2 then return nv, ni end
+  if nv + f.count + 1 > MAX_LIGHT_VERTICES or ni + f.count * 3 > MAX_LIGHT_INDICES then
+    self.stats.dropped_light_vertices = self.stats.dropped_light_vertices + f.count + 1
     return nv, ni
   end
   const d = self.fan_data
@@ -550,7 +561,10 @@ end
 local const CORNERS: const {float} = { -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0 }
 
 local function Renderer:glow_quad(n: integer, x: float, y: float, size: float, r: float, g: float, b: float): integer
-  if n >= MAX_GLOWS then return n end
+  if n >= MAX_GLOWS then
+    self.stats.dropped_glows = self.stats.dropped_glows + 1
+    return n
+  end
   const d = self.glow_data
   const o = n * 6 * GLOW_FLOATS
   for k = 0, 5 do
@@ -563,7 +577,10 @@ end
 
 local function Renderer:line(n: integer, ax: float, ay: float, bx: float, by: float, r: float, g: float, b: float,
                              a: float): integer
-  if n + 2 > MAX_LINE_VERTICES then return n end
+  if n + 2 > MAX_LINE_VERTICES then
+    self.stats.dropped_lines = self.stats.dropped_lines + 1
+    return n
+  end
   const d = self.line_data
   const pax, pay = map.iso(ax, ay)
   const pbx, pby = map.iso(bx, by)
@@ -594,7 +611,11 @@ function Renderer:render(target: gpu.Target, f: Frame, who: explorer.Explorer)
   st.level = level
 
   -- Sprite batch.
-  const batch = Batch { data = self.sprite_data, quads = 0 }
+  st.dropped_quads = 0
+  st.dropped_light_vertices = 0
+  st.dropped_glows = 0
+  st.dropped_lines = 0
+  const batch = Batch { data = self.sprite_data, quads = 0, dropped = 0 }
   st.floors = 0
   for _, fl in iteration.ipairs(world.floors) do
     const sp = cat:sprite(fl.sprite)
@@ -649,6 +670,7 @@ function Renderer:render(target: gpu.Target, f: Frame, who: explorer.Explorer)
     if i == place then figure() end
   end
   st.quads = batch.quads
+  st.dropped_quads = batch.dropped
 
   -- Lights: static fans flicker in color, the lantern is remade where the explorer stands.
   local nv, ni = 0, 0

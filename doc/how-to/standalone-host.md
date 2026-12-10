@@ -11,7 +11,7 @@ Every physical OpenGL or WebGL2 context must have **exactly one** `gpu.ContextOw
 
 ## 1. Use `gpu` without `titan-cui`
 
-If your program never imports `gpu.cui`, it loads no CUI module and links no CUI provider. Make sure the host's GL context is current on the calling thread before every `gpu` call, then draw either into offscreen `Target`s (`Device:pass`) or directly into the host's currently bound framebuffer (`Device:screen_pass`):
+If your program never imports `gpu.cui`, it loads no CUI module and links no CUI provider. Make sure the host's GL context is current on the calling thread before every `gpu` call, then draw either into offscreen `Target`s (`Device:pass`) or directly into the host's currently bound framebuffer (`Device:screen_pass`). Note the [external host state contract](../explanation/ownership-and-state.md#external-host-state-contract): every `gpu` call other than `screen_pass` (including `Device:pass`, `create_target`, `read_pixels`, and clearing `create_texture`) leaves draw and read framebuffer `0` bound, so hosts presenting to a non-zero framebuffer must rebind it before `screen_pass` and before their own draws:
 
 ```titan module target=native name=standalone_gl
 local gpu = import "gpu"
@@ -29,7 +29,9 @@ function start_renderer(loader: foreign function (const *char): *void): Renderer
 end
 
 function draw_frame(r: Renderer, width_px: integer, height_px: integer)
-  -- screen_pass draws into the host's bound framebuffer and leaves that FBO binding intact.
+  -- If the host presents into a non-zero FBO, rebind it here after any offscreen pass/factory.
+  -- screen_pass draws into the bound framebuffer, sets viewport (0, 0, width_px, height_px),
+  -- and leaves that FBO binding intact on exit.
   r.dev:screen_pass(width_px, height_px, function (_: gpu.Pass)
     -- Bind pipelines, uniforms, textures, and issue draws here.
   end, gpu.rgba(0.05, 0.07, 0.1, 1.0), true)
@@ -55,7 +57,7 @@ end
 
 ## 2. Coexist with a native `cui.hud` overlay
 
-`cui.hud` (`titan-cui >= 0.3.0`, native only) draws a CUI overlay into a host-owned OpenGL 3.3 core or OpenGL ES 3.0 context (it is GL-only; hosts using Vulkan, Metal, or Direct3D do not use `cui.hud`). Because `h:ui()` already implements `gpu.ContextOwner` with `gl_owns_errors() == false`, pass `h:ui()` to `gpu.cui.attach(h:ui())` so `gpu` and `cui.hud` share one lock and one epoch:
+`cui.hud` (`titan-cui >= 0.3.0`, native only) draws a CUI overlay into a host-owned OpenGL 3.3 core or OpenGL ES 3.0 context (it is GL-only; hosts using Vulkan, Metal, or Direct3D do not use `cui.hud`). Because `h:ui()` already implements `gpu.ContextOwner` with `gl_owns_errors() == false`, pass `h:ui()` to `gpu.cui.attach(h:ui())` so `gpu` and `cui.hud` share one lock and one epoch. Per the [external host state contract](../explanation/ownership-and-state.md#external-host-state-contract), if your host presents into a non-zero framebuffer (such as Qt `QOpenGLWidget`, GTK `GLArea`, or a post-processing FBO), rebind that framebuffer before `Device:screen_pass` and again before `app.h:render()` whenever `Viewport:show`, `Device:pass`, or a GPU factory ran during the frame:
 
 ```titan module target=native name=hud_coexist
 local controls = import "cui.controls"
@@ -80,8 +82,9 @@ function render_frame(app: OverlayApp, width_pt: float, height_pt: float, scale:
     const w_px = (width_pt * scale) as integer
     const h_px = (height_pt * scale) as integer
     if w_px >= 1 and h_px >= 1 then
+      -- Non-zero host FBO: rebind the host's presented framebuffer before screen_pass.
       dev:screen_pass(w_px, h_px, function (_: gpu.Pass)
-        -- Draw the 3D/2D scene into the host's default framebuffer.
+        -- Draw the 3D/2D scene into the host's currently bound framebuffer.
       end, gpu.rgba(0.06, 0.08, 0.12, 1.0), true)
     end
   end
@@ -89,6 +92,8 @@ function render_frame(app: OverlayApp, width_pt: float, height_pt: float, scale:
   app.h:begin_frame(width_pt, height_pt, scale, dt)
   controls.text(app.h:ui(), "HUD active")
   app.h:end_frame()
+  -- Non-zero host FBO: if a gpu.cui.Viewport, offscreen pass, or factory ran above,
+  -- rebind the host's framebuffer before app.h:render() (non-screen_pass calls leave FBO 0 bound).
   app.h:render()
 end
 

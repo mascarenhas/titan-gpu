@@ -16,8 +16,7 @@ local const HELP_LINES: const {string} = {
   "Q / E: 3D normal plane-change thrust (+Y / -Y, cyan plume)",
   "Drag / Wheel / Arrow keys (viewport focused): Orbit & zoom 3D camera",
   "Enter / R / 1-3: Launch, return to Plan mode, or switch presets 1-3",
-  "Speed button: Cycle 1x / 2x / 4x / 0.5x fixed-step simulation speed",
-  "Guide button: Toggle optional ballistic preview curve (OFF by default)",
+  "F / G / T: Toggle Follow Probe, ballistic Guide curve, or cycle Speed",
   "? key or ? Help: Open/close this Help sheet (Esc or Close restores focus)",
 }
 
@@ -33,8 +32,10 @@ record HudEvents
   const help_closed: boolean
   const burn_clicked: boolean
   const retro_clicked: boolean
-  const burn_held: boolean
-  const retro_held: boolean
+  const burn_hovered: boolean
+  const retro_hovered: boolean
+  const burn_rect: cui.Rect
+  const retro_rect: cui.Rect
 end
 
 local function thruster_tone(state: string): cui.Tone
@@ -72,8 +73,10 @@ function draw(
   local help_closed = false
   local burn_clicked = false
   local retro_clicked = false
-  local burn_held = false
-  local retro_held = false
+  local burn_hovered = false
+  local retro_hovered = false
+  local burn_rect = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  local retro_rect = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
 
   -- Fitted overlay column: leaves the rest of the cui.STACK clear for 3D viewport input.
   layout.column { ui = ui, id = "hud-rail", pad = 12.0, gap = 8.0, width = cui.px(336.0), height = cui.FIT,
@@ -146,11 +149,13 @@ function draw(
         if controls.button { ui = ui, label = "Burn +dv", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
           burn_clicked = true
         end
-        if ui:last_hovered() and ui:mouse_down(cui.MOUSE_LEFT) then burn_held = true end
+        burn_hovered = ui:last_hovered()
+        burn_rect = ui:last_rect()
         if controls.button { ui = ui, label = "Retro -dv", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
           retro_clicked = true
         end
-        if ui:last_hovered() and ui:mouse_down(cui.MOUSE_LEFT) then retro_held = true end
+        retro_hovered = ui:last_hovered()
+        retro_rect = ui:last_rect()
         if controls.button { ui = ui, label = "Plan", variant = cui.BUTTON_OUTLINE, size = cui.SIZE_SM } then
           plan_clicked = true
         end
@@ -217,7 +222,9 @@ function draw(
     help_closed = help_closed,
     burn_clicked = burn_clicked,
     retro_clicked = retro_clicked,
-    burn_held = burn_held,
-    retro_held = retro_held,
+    burn_hovered = burn_hovered,
+    retro_hovered = retro_hovered,
+    burn_rect = burn_rect,
+    retro_rect = retro_rect,
   }
 end

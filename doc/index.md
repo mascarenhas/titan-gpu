@@ -64,8 +64,8 @@ Follow **Part I** for a step-by-step lesson, consult **Part II** for task recipe
 | Target | Graphics API | Rock & provider | Notes |
 | --- | --- | --- | --- |
 | Linux, BSD | OpenGL 3.3 core or OpenGL ES 3.0 | `titan-gpu` (`gpu.so` + `gpu.a`) | Runtime entry-point loader; links only `libc`, `libm`, `libgcc_s` |
-| macOS | OpenGL 3.3 core (4.1 core) | `titan-gpu` (`gpu.so` + `gpu.a`) | Runtime loader through `cui.app` (Cocoa) or host context |
-| Windows | OpenGL 3.3 core (or ES 3.0) | `titan-gpu` (`gpu.dll`) | MSYS2 CLANG64; runtime loader through `cui.app` (Win32) or host context |
+| macOS | OpenGL 3.3 core (4.1 core) | `titan-gpu` (`gpu.so` + `gpu.a`) | Runtime loader through `cui.app` (Cocoa) or host context; hosted CI OpenGL lane wired, hardware receipt pending |
+| Windows | OpenGL 3.3 core (or ES 3.0) | `titan-gpu` (`gpu.dll`) | MSYS2 CLANG64; runtime loader through `cui.app` (Win32) or host context; hosted CI Mesa OpenGL lane wired, hardware receipt pending |
 | Browser | WebGL2 | `titan-gpu-browser` (`gpu.a`) | Ships `gpu/webgl.bindings.mjs` and opt-in `gpu/capture.bindings.mjs` |
 
 Programs that do not import `gpu.cui` load no `cui` module and link no CUI provider.

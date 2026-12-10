@@ -18,9 +18,18 @@ OpenGL state is global across everyone sharing a context. Older integrations oft
 
 `gpu` replaces symmetry with a **directional** state contract:
 
-- **Entry (`B_gpu_enter`):** At the start of every pass, `gpu` sets every capability, mask, viewport, depth range, and framebuffer binding it depends on, never assuming the previous user left them clean. Before every texture upload or pixel readback, `gpu` normalizes pack and unpack pixel-store parameters and unbinds pixel pack/unpack buffers. On desktop OpenGL core vs OpenGL ES 3 / WebGL2, `gpu` loads and calls only dialect-valid functions (`DepthRange`/`ClearDepth` vs `DepthRangef`/`ClearDepthf`).
+- **Entry (`B_gpu_enter`):** At the start of every pass, `gpu` sets every capability, mask, viewport, depth range, and framebuffer binding it depends on, never assuming the previous user left them clean. Before every texture upload or pixel readback, `gpu` normalizes pack and unpack pixel-store parameters and unbinds pixel pack/unpack buffers. Across backends, `gpu` calls only dialect-valid functions (`DepthRange`/`ClearDepth` on desktop OpenGL core, `DepthRangef`/`ClearDepthf` on OpenGL ES 3, and `depthRange`/`clearDepth` on WebGL2).
 - **Exit (`B_gpu_exit`):** On pass exit—whether the pass body returns normally or raises—`gpu` unbinds every texture unit, sampler, uniform slot, VAO, program, and buffer it touched, disables toggled capabilities, restores full color/depth/stencil write masks, and rebinds framebuffer `0` (except `screen_pass`, which preserves the host's framebuffer binding).
 - **Poisoning on failed restore:** If a pass body succeeds on a live epoch and restoring `B_gpu_exit` itself throws (for example a broken WebGL wrapper or revoked grant), `gpu` refuses to hand corrupted state silently back to CUI: it marks the device poisoned and raises `gpu.poisoned`, causing `gpu.cui.Host:device()` to open a fresh `Device` on the next call.
+
+## External host state contract
+
+Standalone OpenGL hosts (SDL, GLFW, EGL, Qt `QOpenGLWidget`, GTK `GLArea`, or custom engines with MSAA/HDR/post-processing framebuffers) and `cui.hud` / `cui.web.Hud` overlays share the context under these explicit rules:
+
+- **Non-`screen_pass` calls leave framebuffer `0` bound:** Every `gpu` section other than `Device:screen_pass`—including `Device:pass`, `Device:read_pixels`, `Device:create_target`, and clearing `Device:create_texture` / borrowed viewport targets—leaves **draw and read framebuffer `0`** bound and **Baseline B** exit state.
+- **Rebind non-zero host framebuffers before `screen_pass`, `Hud:render`, and host draws:** `Device:screen_pass` draws into whichever framebuffer is bound at entry and keeps that binding intact on exit, but any earlier `gpu` factory, readback, offscreen `Device:pass`, or `gpu.cui.Viewport:show` in the same frame will have rebound framebuffer `0`. Hosts presenting into a non-zero framebuffer must rebind their framebuffer before calling `Device:screen_pass`, before `Hud:render()`, and before issuing their own draws.
+- **State left changed by `gpu`:** `Device:screen_pass` and `Device:pass` set the GL viewport to `(0, 0, width, height)` and do not restore the host's previous viewport. `Device:screen_pass` writes to the host framebuffer's alpha channel (`opaque = false`). Clearing factories turn off scissor and rasterizer discard and update clear color and color mask; `create_pipeline` with samplers leaves program `0`; `B_gpu_exit` resets capability enables and write masks, while blend, depth, stencil, and cull *functions* retain the last pipeline's values.
+- **Desktop state `gpu` relies on the host to keep:** On desktop OpenGL, `gpu` never sets `GL_POLYGON_MODE` (expects `GL_FILL`), `GL_PRIMITIVE_RESTART` / `GL_PRIMITIVE_RESTART_FIXED_INDEX` (expects disabled), or `GL_FRAMEBUFFER_SRGB` (expects the host's intended setting for `screen_pass`, matching `cui.hud`'s host obligations).
 
 ## Error-channel ownership
 

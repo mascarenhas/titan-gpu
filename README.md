@@ -119,9 +119,11 @@ make lint-browser                   # strict lint for the browser target
 make browser-test                   # suites and grant gates in headless Chromium (WebGL2)
 make gen                            # regenerate web/*.bindings.mjs from web/*.d.ts
 make gen-check                      # verify manifests match .d.ts and backend invocations
-make cui-test CUI=DIR               # gpu.cui + isometric room on Xvfb X11 and cage Wayland
-make examples CUI=DIR               # build examples/viewport-demo and examples/gpu-only
-make consumer                       # build/run examples/gpu-only without cui (dynamic & --static)
+make cui-test CUI=DIR               # gpu.cui + isometric room (linux: Xvfb X11 & cage Wayland; macos: cocoa; windows: win32)
+make examples CUI=DIR               # build native examples: viewport-demo, gpu-only, and gravity-assist
+make browser-examples CUI_BROWSER=DIR # build browser gravity-assist into build/browser-*/examples/gravity-assist/www
+make gravity-test CUI=DIR CUI_BROWSER=DIR CHROME=... # build and run gravity-assist X11/Wayland/Chromium oracle suite
+make consumer                       # build/run examples/gpu-only without cui on TITAN_PATH_0_6 (dynamic & --static)
 lua scripts/doc_check.lua           # verify 100% reference coverage & strict-lint all doc snippets
 ```
 
@@ -139,7 +141,7 @@ uninstalled `titan-cui` checkout provider instead of the SDK tree. Set
 | `web/` | Source `.d.ts` grant declarations and generated `gpu-{webgl,capture}.bindings.mjs` |
 | `doc/` | Diátaxis manual (tutorial, how-to guides, reference, explanation) |
 | `skills/titan-gpu/SKILL.md` | Agent skill cartridge |
-| `examples/` | `viewport-demo` (docked 2:1 isometric room with visibility lightmap and wall cutaway) and `gpu-only` |
+| `examples/` | `viewport-demo` (docked 2:1 isometric room), `gpu-only`, `gravity-assist` (portable 3D slingshot), and `arcane-library` (live isometric dungeon + dynamic visibility lighting) |
 | `tests/`, `tests-cui/` | Conformance, browser grant/loss, and `gpu.cui` acceptance suites |
 | `scripts/` | `build_gpu.lua` (build/test/stage driver) and `doc_check.lua` (API coverage and snippet lint gate) |
 | `titan-gpu-*.rockspec` | Native and browser LuaRocks format 3.0 rockspecs |

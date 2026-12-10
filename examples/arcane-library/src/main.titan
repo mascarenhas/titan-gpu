@@ -148,6 +148,11 @@ local function Demo:panel(ui: cui.Context)
                                          st.quads, st.floors, st.pieces))
         controls.text(ui, strings.format("%d light polygon points, %d pieces faded, atlas level %d",
                                          st.light_points, st.faded, st.level))
+        if st.dropped_quads > 0 or st.dropped_light_vertices > 0 or st.dropped_glows > 0 or st.dropped_lines > 0 then
+          controls.text(ui, strings.format("Cap drops: %d quads, %d light verts, %d glows, %d lines",
+                                           st.dropped_quads, st.dropped_light_vertices, st.dropped_glows,
+                                           st.dropped_lines))
+        end
       else
         controls.text(ui, "No GPU context (software renderer)")
       end

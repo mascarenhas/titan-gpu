@@ -72,14 +72,57 @@ fi
 root=$("$titanc" --print-root | tr -d '\r')
 [ "$(to_mixed "$root")" = "$prefix_m" ] || die "titanc --print-root ($root) != TITAN_PREFIX ($prefix_m)"
 
-work=${1:-$(mktemp -d "${TMPDIR:-/tmp}/gpu-package-smoke.XXXXXX")}
-[ ! -e "$work" ] || die "workspace must not already exist: $work"
-mkdir -p "$work"
-trap 'rm -rf "$work"' EXIT
+auto_work=0
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+  [ ! -e "$1" ] || die "workspace must not already exist: $1"
+  mkdir -p "$1"
+  work=$(cd "$1" && pwd -P)
+else
+  auto_work=1
+  work=$(mktemp -d "${TMPDIR:-/tmp}/gpu-package-smoke.XXXXXX")
+  work=$(cd "$work" && pwd -P)
+fi
+
+lr() { "$luarocks" --lua-version=5.5 --tree="$lr_tree" "$@"; }
+
+remove_rock() {
+  if ((windows)); then
+    MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$uninstall") $1 0.1.0-1"
+  else
+    "$uninstall" "$1" 0.1.0-1
+  fi
+}
+
+installed_native=0
+installed_browser=0
+cleanup() {
+  local rc=$?
+  if ((installed_browser)) && lr show titan-gpu-browser >/dev/null 2>&1; then
+    echo "package-smoke: removing titan-gpu-browser after failure" >&2
+    remove_rock titan-gpu-browser >&2 || true
+  fi
+  if ((installed_native)) && lr show titan-gpu >/dev/null 2>&1; then
+    echo "package-smoke: removing titan-gpu after failure" >&2
+    remove_rock titan-gpu >&2 || true
+  fi
+  rm -rf "$work"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+# Preflight: refuse to mutate an SDK that already holds titan-gpu or titan-gpu-browser.
+! lr show titan-gpu >/dev/null 2>&1 || die "titan-gpu is already installed in $prefix_m"
+! lr show titan-gpu-browser >/dev/null 2>&1 || die "titan-gpu-browser is already installed in $prefix_m"
+[ ! -e "$prefix_u/lib/titan/0.6/gpu.so" ] && [ ! -e "$prefix_u/lib/titan/0.6/gpu.a" ] && \
+  [ ! -e "$prefix_u/lib/titan/0.6/gpu.dll" ] || die "pre-existing native gpu provider in $prefix_m"
+if ((smoke_browser)); then
+  [ ! -e "$prefix_u/lib/titan-browser/0.6/gpu.a" ] && [ ! -e "$prefix_u/lib/titan-browser/0.6/gpu" ] || \
+    die "pre-existing browser gpu provider in $prefix_m"
+fi
 
 src="$work/src"
 git clone -q --no-hardlinks "$repo" "$src"
-git -C "$src" -c user.name=smoke -c user.email=smoke@local tag -f v0.1.0 HEAD >/dev/null
+git -C "$src" -c user.name=smoke -c user.email=smoke@local -c tag.gpgsign=false tag -f v0.1.0 HEAD >/dev/null
 if ((windows)); then
   src_url="git+file://$(cygpath -m "$src")"
 else
@@ -108,8 +151,8 @@ native_rock="$pack_dir/titan-gpu-0.1.0-1.src.rock"
 [ -f "$native_rock" ] || die "missing packed $native_rock"
 
 echo "package-smoke: installing titan-gpu-0.1.0-1 into $prefix_m"
-"$luarocks" --lua-version=5.5 --tree="$lr_tree" install "$native_rock"
-
+installed_native=1
+(cd "$pack_dir" && lr install "$native_rock")
 if ((windows)); then
   [ -f "$prefix_u/lib/titan/0.6/gpu.dll" ] || die "gpu.dll not published"
 else
@@ -173,7 +216,8 @@ if ((smoke_browser)); then
   [ -f "$browser_rock" ] || die "missing packed $browser_rock"
 
   echo "package-smoke: installing titan-gpu-browser-0.1.0-1 into $prefix_m"
-  "$luarocks" --lua-version=5.5 --tree="$lr_tree" install "$browser_rock"
+  installed_browser=1
+  (cd "$pack_dir" && lr install "$browser_rock")
 
   bdir="$prefix_u/lib/titan-browser/0.6"
   [ -s "$bdir/gpu.a" ] || die "browser gpu.a not published"
@@ -186,24 +230,27 @@ if ((smoke_browser)); then
   mkdir -p "$bcons"
   "$titanc" -q -T browser -o "$bcons/obj" --tree "$cui_dir" --exe "$bcons/app.mjs" main
   [ -s "$bcons/app.wasm" ] || die "browser consumer app.wasm missing"
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+      const bad = WebAssembly.Module.imports(mod).filter(
+        i => !(i.module === "wasi_snapshot_preview1" || (i.module === "env" && i.name.startsWith("titan_")))
+      );
+      if (bad.length) { console.error("unexpected custom Wasm imports:", bad); process.exit(1); }
+    ' "$bcons/app.wasm"
+  fi
 
   # Uninstall browser rock first (dependency order).
-  if ((windows)); then
-    cmd //c "$(cygpath -w "$uninstall")" titan-gpu-browser
-  else
-    "$uninstall" titan-gpu-browser
-  fi
+  remove_rock titan-gpu-browser
+  installed_browser=0
   [ ! -e "$bdir/gpu.a" ] || die "gpu.a remained after uninstall"
   [ ! -e "$bdir/gpu" ] || die "browser gpu/ directory remained after uninstall"
 fi
 
-if ((windows)); then
-  cmd //c "$(cygpath -w "$uninstall")" titan-gpu
-else
-  "$uninstall" titan-gpu
-fi
+remove_rock titan-gpu
+installed_native=0
 [ ! -e "$prefix_u/lib/titan/0.6/gpu.so" ] || die "gpu.so remained after uninstall"
 [ ! -e "$prefix_u/lib/titan/0.6/gpu.a" ] || die "gpu.a remained after uninstall"
 [ ! -e "$prefix_u/lib/titan/0.6/gpu.dll" ] || die "gpu.dll remained after uninstall"
-
 echo "package-smoke: PASS"

@@ -215,7 +215,7 @@ Uploads `view` and all appended vertices and indices to `dev`'s GPU buffers. Cal
 function Batch:draw(pass: gpu.Pass, first: integer?, count: integer?)
 ```
 
-Binds the batch's vertex, index, and uniform buffers (slot `0`) on `pass` and draws `count` indices starting at `first` (defaults: `first = 0`, `count = uploaded_indices - first`). A `count` of `0` is a no-op. Raises `gpu.range` if the range exceeds what the last `upload` sent, or `gpu.unbound` if `upload` has not sent geometry.
+Binds the batch's vertex, index, and uniform buffers (slot `0`) on `pass` and draws `count` indices starting at `first` (defaults: `first = 0`, `count = uploaded_indices - first`). A `count` of `0` (including when `upload` has not sent geometry yet) is a no-op. Raises `gpu.range` if `first` or `count` is negative or exceeds what the last `upload` sent.
 
 ### `Batch:close`
 

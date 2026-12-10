@@ -476,7 +476,7 @@ const FORMAT_RGBA8_SRGB: integer
 const FORMAT_R8: integer
 ```
 
-- `FORMAT_RGBA8`: 4 bytes/texel straight RGBA; the only format allowed as a `Target` color attachment.
+- `FORMAT_RGBA8`: 4 bytes/texel unsigned-normalized RGBA8; the only format allowed as a `Target` color attachment.
 - `FORMAT_RGBA8_SRGB`: 4 bytes/texel sRGB-encoded RGB with linear alpha (decoded to linear when sampled; not renderable as a `Target`).
 - `FORMAT_R8`: 1 byte/texel single-channel red texture (samples as `(r, 0, 0, 1)`; not renderable as a `Target`).
 
@@ -1053,7 +1053,7 @@ Deletes the framebuffer and optional depth/stencil renderbuffer. Does **not** cl
 function Device:read_pixels(target: Target): string
 ```
 
-Reads `target`'s color attachment as tightly packed straight RGBA bytes (`width * height * 4` bytes), flipped to **top-to-bottom** row order. Not callable inside a pass.
+Reads `target`'s color attachment as tightly packed stored RGBA8 bytes (`width * height * 4` bytes), flipped to **top-to-bottom** row order without alpha conversion. The RGB channels reflect whatever alpha convention was written into `target` (opaque targets store alpha `255`, whereas a translucent intermediate accumulated with premultiplied source-over stores premultiplied RGB); convert explicitly only when exporting with a known alpha representation. Not callable inside a pass.
 
 In the browser, the page must compose `gpu/capture.bindings.mjs`; without that opt-in grant, `read_pixels` raises `gpu.gl_error` and leaves the device usable.
 
@@ -1090,7 +1090,7 @@ function Device:screen_pass(width: integer, height: integer, body: function(Pass
                             clear_depth: boolean?, clear_stencil: integer?)
 ```
 
-Runs a render pass into whatever framebuffer the external host already has bound, with viewport `(0, 0, width, height)`, leaving the host's framebuffer binding intact on exit. Intended for standalone hosts (and `cui.hud` coexistence) rather than `gpu.cui` viewports.
+Runs a render pass into whatever framebuffer the external host already has bound, with viewport `(0, 0, width, height)`, writing all four RGBA channels (`opaque = false`) and leaving the host's framebuffer binding intact on exit (it does not restore the host's previous viewport). Because all other `gpu` calls leave draw and read framebuffer `0` bound, hosts presenting to a non-zero framebuffer must rebind it before calling `screen_pass` and before `Hud:render`; see [External host state contract](../explanation/ownership-and-state.md#external-host-state-contract). Intended for standalone hosts (and `cui.hud` coexistence) rather than `gpu.cui` viewports.
 
 ### `Pass:set_pipeline`
 
@@ -1185,5 +1185,5 @@ Draws `count` indices starting at index `first` (not byte offset), `instances` t
 
 ## Directional GL state contract (Baseline B)
 
-- **On pass entry (`B_gpu_enter`):** `gpu` never assumes the previous context user preserved GPU state. It explicitly binds the target framebuffer (unless `screen_pass`), sets viewport, disables scissor/blend/depth/cull/stencil/rasterizer-discard/sample-coverage/alpha-to-coverage/polygon-offset, resets depth range to `[0, 1]` (using `DepthRange` on desktop core and `DepthRangef` on ES/WebGL2), and sets color/depth/stencil masks before clearing. Every texture and pixel transfer explicitly normalizes pack/unpack alignment (`1`), skips/row-length (`0`), pixel buffer bindings (`0`), and on WebGL2 `UNPACK_FLIP_Y_WEBGL = false` and `UNPACK_PREMULTIPLY_ALPHA_WEBGL = false`.
-- **On pass exit (`B_gpu_exit`):** `gpu` unbinds every texture unit and sampler it touched (returning to texture unit `0`), unbinds every uniform block slot it touched, unbinds VAO, program, array/uniform/pack/unpack buffers (and element array buffer on ES/WebGL2), disables all toggled capabilities, restores full write masks `(true, true, true, true)` / depth `true` / stencil `0xFF`, and binds framebuffer `0` (except `screen_pass`, which preserves the host's framebuffer binding).
+- **On pass entry (`B_gpu_enter`):** `gpu` never assumes the previous context user preserved GPU state. It explicitly binds the target framebuffer (unless `screen_pass`), sets viewport, disables scissor/blend/depth/cull/stencil/rasterizer-discard/sample-coverage/alpha-to-coverage/polygon-offset, resets depth range to `[0, 1]` (using `DepthRange` on desktop core, `DepthRangef` on OpenGL ES 3, and `depthRange` on WebGL2), and sets color/depth/stencil masks before clearing (using `ClearDepth`, `ClearDepthf`, or `clearDepth` respectively). Every texture and pixel transfer explicitly normalizes pack/unpack alignment (`1`), skips/row-length (`0`), pixel buffer bindings (`0`), and on WebGL2 `UNPACK_FLIP_Y_WEBGL = false` and `UNPACK_PREMULTIPLY_ALPHA_WEBGL = false`.
+- **On pass exit (`B_gpu_exit`):** `gpu` unbinds every texture unit and sampler it touched (returning to texture unit `0`), unbinds every uniform block slot it touched, unbinds VAO, program, array/uniform/pack/unpack buffers (and element array buffer on ES/WebGL2), disables all toggled capabilities, restores full write masks `(true, true, true, true)` / depth `true` / stencil `0xFF`, and binds draw and read framebuffer `0` (except `screen_pass`, which preserves the host's framebuffer binding). For standalone hosts and non-zero framebuffers, see [External host state contract](../explanation/ownership-and-state.md#external-host-state-contract).

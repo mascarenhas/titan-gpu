@@ -2,7 +2,9 @@
 
 A portable 3D Cassini–Saturn–Titan orbital slingshot simulator built from **one unchanged
 Titan source** that runs in a native window (OpenGL 3.3 Core / OpenGL ES 3.0) and in the
-browser (WebGL2 WebAssembly) with zero custom Wasm imports and zero handwritten JavaScript.
+browser (WebGL2 WebAssembly) with no custom Wasm imports and no JavaScript in the providers
+(the browser example ships only a thin static host page `host.mjs` that composes the generated
+reflection grant manifests).
 
 ## Architecture
 
@@ -43,4 +45,15 @@ browser (WebGL2 WebAssembly) with zero custom Wasm imports and zero handwritten 
 - **`Shift` / `X` or hold `Retro -dv`:** Retrograde brake (−Δv, orange plume).
 - **`Q` / `E`:** 3D normal plane-change thrust (+Y / −Y, cyan plume).
 - **`Enter` / `R` / `1`–`3`:** Launch, return to Plan mode, or switch mission presets.
+- **`F` / `G` / `T`:** Toggle Follow Probe camera, toggle ballistic Guide curve, or cycle simulation speed.
 - **`?` or `? Help`:** Open/close the Help sheet (`Esc` or `Close` restores viewport focus).
+
+## Build and verify
+
+From the repository root (with `CUI` / `CUI_BROWSER` pointing to `titan-cui` providers when not installed in the SDK):
+
+```sh
+make examples CUI=/path/to/titan-cui/build/linux-production
+make browser-examples CUI_BROWSER=/path/to/titan-cui/build/browser-production/provider
+make gravity-test CUI=/path/to/titan-cui/build/linux-production CUI_BROWSER=/path/to/titan-cui/build/browser-production/provider CHROME=/path/to/chrome-headless-shell
+```

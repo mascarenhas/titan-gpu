@@ -1,21 +1,29 @@
-// Browser host for examples/gravity-assist: composes the generated reflection grants of
-// titan-cui (`cui`, `cui-page`, `cui-webgl`) and titan-gpu (`gpu-webgl`). Accepts program
-// arguments via `?args=--preset=1,--steps=240,--freeze` or URL hash JSON `{"args": [...]}`.
-const hash = location.hash.length > 1 ? JSON.parse(decodeURIComponent(location.hash.slice(1))) : {};
-const query = new URLSearchParams(location.search).get("args");
-const args = hash.args ?? (query ? query.split(",") : []);
+// Browser host for examples/gravity-assist: statically composes the generated reflection grants
+// of titan-cui (`cui`, `cui-page`, `cui-webgl`) and titan-gpu (`gpu-webgl`). Accepts only a
+// validated string array of program arguments via `?args=--preset=1,--steps=240,--freeze` or
+// URL hash JSON `{"args": [...]}`.
+import * as cuiBindings from "./cui/cui.bindings.mjs";
+import * as cuiPageBindings from "./cui/cui-page.bindings.mjs";
+import * as cuiWebglBindings from "./cui/cui-webgl.bindings.mjs";
+import * as gpuWebglBindings from "./gpu/gpu-webgl.bindings.mjs";
+import create from "./gravity-assist.mjs";
+
+function parseArgs() {
+  if (location.hash.length > 1) {
+    try {
+      const raw = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+      if (raw && Array.isArray(raw.args) && raw.args.every(a => typeof a === "string")) {
+        return raw.args;
+      }
+    } catch {}
+  }
+  const query = new URLSearchParams(location.search).get("args");
+  return query ? query.split(",") : [];
+}
+
+const args = parseArgs();
 const decoder = new TextDecoder();
 const text = bytes => (bytes ? decoder.decode(bytes) : "");
-
-let webglContext = null;
-{
-  const realGetContext = HTMLCanvasElement.prototype.getContext;
-  HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
-    const ctx = realGetContext.call(this, type, ...rest);
-    if (type === "webgl2" && ctx) webglContext = ctx;
-    return ctx;
-  };
-}
 
 const state = {
   out: [],
@@ -25,7 +33,6 @@ const state = {
   kind: null,
   failure: null,
   rejections: [],
-  gl: () => webglContext,
 };
 window.__gravity = state;
 window.addEventListener("unhandledrejection", ev => {
@@ -39,21 +46,13 @@ const sink = (list, log) => chunk => {
 };
 
 const stage = document.getElementById("stage");
-const modPaths = hash.modules ?? [
-  "./cui/cui.bindings.mjs",
-  "./cui/cui-page.bindings.mjs",
-  "./cui/cui-webgl.bindings.mjs",
-  "./gpu/gpu-webgl.bindings.mjs",
-];
-const modules = await Promise.all(modPaths.map(p => import(p)));
+const modules = [cuiBindings, cuiPageBindings, cuiWebglBindings, gpuWebglBindings];
 const generated = modules.map(m => m.createGenerated({ root: stage }, { allowAmbient: m.requestedGlobalAnchors }));
-const composed = modules[0].composeBindings(generated);
-const { default: create } = await import(hash.image ?? "./gravity-assist.mjs");
+const composed = cuiBindings.composeBindings(generated);
 const instance = create({
   ...composed,
   stdout: sink(state.out, console.log),
   stderr: sink(state.err, console.warn),
-  env: hash.env ?? {},
 });
 try {
   await instance.initialize();

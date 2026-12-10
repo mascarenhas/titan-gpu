@@ -385,93 +385,127 @@ local function GpuAssets.open(dev: gpu.Device): GpuAssets
   const block_frame: const {gpu.UniformBlock} = { FRAME_LAYOUT.block }
   const smp_one: const {string} = { "u_tex" }
 
+  local ok = false
   const frame_ubuf = dev:create_buffer(gpu.BUFFER_UNIFORM, FRAME_LAYOUT.byte_size, true)
+  defer if not ok then frame_ubuf:close() end
   const draw_ubuf = dev:create_buffer(gpu.BUFFER_UNIFORM, MAX_DRAWS * draw_stride, true)
+  defer if not ok then draw_ubuf:close() end
 
   const lit_sh = dev:create_shader(LIT_VS, LIT_FS)
   defer lit_sh:close()
   const lit_pipe = dev:create_pipeline { shader = lit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     samplers = smp_one, blend = gpu.BLEND_OPAQUE, depth_test = true, depth_write = true, cull = gpu.CULL_BACK }
+  defer if not ok then lit_pipe:close() end
   const lit_double_pipe = dev:create_pipeline { shader = lit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     samplers = smp_one, blend = gpu.BLEND_OPAQUE, depth_test = true, depth_write = true, cull = gpu.CULL_NONE }
+  defer if not ok then lit_double_pipe:close() end
 
   const ring_sh = dev:create_shader(LIT_VS, RING_FS)
   defer ring_sh:close()
   const ring_pipe = dev:create_pipeline { shader = ring_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     samplers = smp_one, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then ring_pipe:close() end
 
   const unlit_sh = dev:create_shader(UNLIT_VS, UNLIT_FS)
   defer unlit_sh:close()
   const unlit_alpha_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = true, cull = gpu.CULL_BACK }
+  defer if not ok then unlit_alpha_pipe:close() end
   const halo_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false, cull = gpu.CULL_FRONT }
+  defer if not ok then halo_pipe:close() end
   const plume_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
     blend = gpu.BLEND_ADDITIVE, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then plume_pipe:close() end
 
   const star_sh = dev:create_shader(STAR_VS, STAR_FS)
   defer star_sh:close()
   const star_pipe = dev:create_pipeline { shader = star_sh, vertices = STAR_VERT_LAYOUT, instances = STAR_INST_LAYOUT,
     uniform_blocks = block_frame, blend = gpu.BLEND_ADDITIVE, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then star_pipe:close() end
 
   const line_solid_sh = dev:create_shader(LINE_SOLID_VS, UNLIT_FS)
   defer line_solid_sh:close()
   const line_solid_pipe = dev:create_pipeline { shader = line_solid_sh, vertices = LINE_POS_LAYOUT,
     uniform_blocks = blocks_both, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false,
     topology = gpu.TOPOLOGY_LINE_STRIP }
+  defer if not ok then line_solid_pipe:close() end
 
   const line_color_sh = dev:create_shader(LINE_COLOR_VS, LINE_COLOR_FS)
   defer line_color_sh:close()
   const line_color_pipe = dev:create_pipeline { shader = line_color_sh, vertices = TRAIL_VERT_LAYOUT,
     uniform_blocks = blocks_both, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false,
     topology = gpu.TOPOLOGY_LINE_STRIP }
+  defer if not ok then line_color_pipe:close() end
 
   const saturn_tex = dev:create_texture(textures.SATURN_TEX_W, textures.SATURN_TEX_H, textures.build_saturn_rgba(),
     gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then saturn_tex:close() end
   const ring_tex = dev:create_texture(textures.RING_TEX_W, textures.RING_TEX_H, textures.build_ring_rgba(),
     gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then ring_tex:close() end
   const titan_tex = dev:create_texture(textures.TITAN_TEX_W, textures.TITAN_TEX_H, textures.build_titan_rgba(),
     gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then titan_tex:close() end
   const white_tex = dev:create_texture(1, 1, strings.char(255, 255, 255, 255), gpu.FORMAT_RGBA8)
+  defer if not ok then white_tex:close() end
   const repeat_smp = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_REPEAT, gpu.WRAP_CLAMP)
+  defer if not ok then repeat_smp:close() end
   const clamp_smp = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer if not ok then clamp_smp:close() end
 
   const saturn_mesh = mesh.uv_sphere(orbit.SATURN_BODY_R, 36, 24):upload(dev)
+  defer if not ok then saturn_mesh:close() end
   const ring_mesh = mesh.ring_disc(orbit.RING_INNER_R, orbit.RING_OUTER_R, textures.RING_SEGMENTS):upload(dev)
+  defer if not ok then ring_mesh:close() end
   const titan_mesh = mesh.uv_sphere(orbit.TITAN_BODY_R, 24, 18):upload(dev)
+  defer if not ok then titan_mesh:close() end
   const halo_mesh = mesh.uv_sphere(0.78, 20, 16):upload(dev)
+  defer if not ok then halo_mesh:close() end
   const bus_mesh = make_cylinder(0.14, 0.16, 0.36, 8):upload(dev)
+  defer if not ok then bus_mesh:close() end
   const dish_mesh = mesh.cone(0.24, 0.12, 14):upload(dev)
+  defer if not ok then dish_mesh:close() end
   const boom_mesh = make_cylinder(0.018, 0.018, 0.65, 6):upload(dev)
+  defer if not ok then boom_mesh:close() end
   const plume_mesh = mesh.cone(0.18, 0.75, 12):upload(dev)
+  defer if not ok then plume_mesh:close() end
   const gate_outer_mesh = mesh.torus(1.45, 0.08, 36, 12):upload(dev)
+  defer if not ok then gate_outer_mesh:close() end
   const gate_inner_mesh = mesh.torus(1.05, 0.03, 28, 8):upload(dev)
+  defer if not ok then gate_inner_mesh:close() end
 
   -- Starfield unit quad + 460 instance positions
   const sq = gpu.floats(8)
   sq:set4(0, -1.0, -1.0, 1.0, -1.0)
   sq:set4(4, 1.0, 1.0, -1.0, 1.0)
   const star_quad_vb = dev:create_buffer(gpu.BUFFER_VERTEX, 8 * 4)
+  defer if not ok then star_quad_vb:close() end
   star_quad_vb:write_floats(0, sq)
   const si = gpu.indices(6)
   si:set3(0, 0, 1, 2)
   si:set3(3, 0, 2, 3)
   const star_quad_ib = dev:create_buffer(gpu.BUFFER_INDEX, 6 * 4)
+  defer if not ok then star_quad_ib:close() end
   star_quad_ib:write_indices(0, si)
   const star_bytes = textures.build_starfield_positions()
   const star_inst_vb = dev:create_buffer(gpu.BUFFER_VERTEX, #star_bytes)
+  defer if not ok then star_inst_vb:close() end
   star_inst_vb:write(0, star_bytes)
 
   -- Closed Titan orbital track (96 + 1 vertices to close the loop as TOPOLOGY_LINE_STRIP)
   const track_raw = textures.build_titan_track_positions(orbit.TITAN_ORBIT_R)
   const track_closed = track_raw .. strings.sub(track_raw, 1, 12)
   const titan_track_vb = dev:create_buffer(gpu.BUFFER_VERTEX, #track_closed)
+  defer if not ok then titan_track_vb:close() end
   titan_track_vb:write(0, track_closed)
 
   const trail_vb = dev:create_buffer(gpu.BUFFER_VERTEX, TRAIL_CAPACITY * TRAIL_FLOATS * 4, true)
+  defer if not ok then trail_vb:close() end
   const guide_vb = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_GUIDE_POINTS * 3 * 4, true)
+  defer if not ok then guide_vb:close() end
 
-  return GpuAssets {
+  const made = GpuAssets {
     dev = dev, draw_stride = draw_stride, draw_floats = draw_floats, frame_floats = frame_floats,
     frame_ubuf = frame_ubuf, draw_ubuf = draw_ubuf,
     lit_pipe = lit_pipe, lit_double_pipe = lit_double_pipe, ring_pipe = ring_pipe,
@@ -486,6 +520,8 @@ local function GpuAssets.open(dev: gpu.Device): GpuAssets
     titan_track_vb = titan_track_vb, trail_vb = trail_vb, guide_vb = guide_vb,
     closed = false,
   }
+  ok = true
+  return made
 end
 
 local function GpuAssets:close()

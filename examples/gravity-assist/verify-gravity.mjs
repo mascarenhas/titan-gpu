@@ -1,16 +1,20 @@
 // Deterministic acceptance suite for examples/gravity-assist (Design R2 §10.2).
 // Verifies:
-//   1. orbit.titan & textures.titan byte-identical to original Three.js reference
+//   1. orbit.titan & textures.titan byte-identical to original Three.js reference (when --orig-dir supplied)
 //   2. Zero custom Wasm imports on gravity-assist.wasm
-//   3. Exact 240-step Preset 1 telemetry equality across X11 Xvfb, Wayland cage, and Chromium 156
-//      (compared directly against original orbit.titan reference output)
+//   3. Exact 240-step Preset 1 telemetry equality against the fixed independent orbit.titan oracle
+//      tuple (steps=223, CAPTURED) across X11 Xvfb, Wayland cage, and Chromium 156
 //   4. Fixed pixel probes (Saturn sunlit limb, B-ring, Cassini Division gap, trail/spacecraft,
 //      HUD card) non-degenerate and consistent across X11, Wayland, and Chromium 156
 //   5. Paused Plan mode (`dirty = false` skips redundant GPU renders)
-//   6. Chromium 156 trusted input (drag orbit, wheel zoom, arrow orbit, Space burn, `?` Help
-//      sheet open/close + focus restore), resize, and mid-flight WEBGL_lose_context -> device 2
-//      recovery continuing the exact same trajectory.
+//   6. Chromium 156 trusted input (drag orbit, wheel zoom, arrow orbit, Space burn, OS key-repeat
+//      suppression for `?` and `Enter`, drag-through over Burn +dv causing no burn, held Burn +dv
+//      stopping immediately on release without adding TAP_PULSE_SECS, `?` Help open/close + focus
+//      restore), resize, and mid-flight WEBGL_lose_context -> device 2 recovery matching the
+//      uninterrupted Preset 1 oracle at step 223.
 //
+// Build first from repo root:
+//   make examples CUI=... && make browser-examples CUI_BROWSER=...
 // Usage:
 //   node examples/gravity-assist/verify-gravity.mjs [--shots DIR] [--swarm-shots DIR]
 
@@ -42,11 +46,51 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
+// Independently established from the unmodified Three.js orbit.titan (Preset 1, zero thruster input).
+const PRESET1_240_ORACLE = {
+  preset: 1,
+  steps: 223,
+  t: "5.182917",
+  phase: "CAPTURED",
+  hud: "CAPTURED | v 1.64 | Δv -0.04 | Titan 0.5 | Fuel 100%",
+  pos: "-9.55751,-0.18511,2.26442",
+  vel: "-1.42728,0.20894,0.77109",
+  saturn: "9.82384",
+  titan: "0.54266",
+  gate: "8.44231",
+  fuel: "100.00",
+  dv: "-0.04168",
+};
+const PRESET1_180_ORACLE = {
+  preset: 1,
+  steps: 180,
+  t: "4.200000",
+  phase: "CRUISE",
+  pos: "-7.86954,0.01755,3.31600",
+  vel: "-2.16765,-0.27588,-1.71895",
+  saturn: "8.53966",
+  titan: "2.30242",
+  gate: "10.39348",
+  fuel: "100.00",
+  dv: "0.17190",
+};
+
+function assertOracle(tel, oracle, label) {
+  const fields = ["preset", "steps", "t", "phase", "pos", "vel", "saturn", "titan", "gate", "fuel", "dv"];
+  if (oracle.hud !== undefined) fields.push("hud");
+  for (const k of fields) {
+    assert(tel[k] === oracle[k],
+      `${label}: oracle mismatch on ${k}: got=${JSON.stringify(tel[k])} want=${JSON.stringify(oracle[k])}\n  full=${JSON.stringify(tel)}`);
+  }
+}
+
 function parseArgs(argv) {
   const opts = {
     origDir: process.env.GRAVITY_ORIG_DIR || null,
     cuiProvider: process.env.GPU_CUI_NATIVE_PROVIDER || null,
     gpuProvider: GPU_N,
+    nativeBin: NATIVE_BIN,
+    browserWww: BROWSER_WWW,
     shotsDir: join(ROOT, "build/browser-production/examples/gravity-assist/shots"),
     swarmShots: null,
     chrome: process.env.TITAN_CHROME,
@@ -56,6 +100,8 @@ function parseArgs(argv) {
     if (a === "--orig-dir") opts.origDir = argv[++i];
     else if (a === "--cui-provider") opts.cuiProvider = argv[++i];
     else if (a === "--gpu-provider") opts.gpuProvider = argv[++i];
+    else if (a === "--native-bin") opts.nativeBin = argv[++i];
+    else if (a === "--browser-www") opts.browserWww = argv[++i];
     else if (a === "--shots") opts.shotsDir = argv[++i];
     else if (a === "--swarm-shots") opts.swarmShots = argv[++i];
     else if (a === "--chrome") opts.chrome = argv[++i];
@@ -289,7 +335,7 @@ async function startChrome(chrome) {
   return { proc, profile, cdp: new Cdp(ws) };
 }
 
-async function openGravityPage(browser, origin, args, width = 1280, height = 800) {
+async function openGravityPage(browser, origin, args, width = 1280, height = 800, captureWebgl = false) {
   const { cdp } = browser;
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
@@ -312,12 +358,23 @@ async function openGravityPage(browser, origin, args, width = 1280, height = 800
   await cdp.send("Runtime.enable", {}, sessionId);
   await cdp.send("Log.enable", {}, sessionId);
   await cdp.send("Page.enable", {}, sessionId);
+  if (captureWebgl) {
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const realGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+          const ctx = realGetContext.call(this, type, ...rest);
+          if (type === "webgl2" && ctx) window.__testWebgl2 = ctx;
+          return ctx;
+        };
+      })();`,
+    }, sessionId);
+  }
   await cdp.send("Page.bringToFront", {}, sessionId);
   await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
   await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
   const hash = encodeURIComponent(JSON.stringify({ args }));
   await cdp.send("Page.navigate", { url: `${origin}/index.html#${hash}` }, sessionId);
-
   const evalJs = async expr => {
     const r = await cdp.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true }, sessionId);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
@@ -356,6 +413,8 @@ async function openGravityPage(browser, origin, args, width = 1280, height = 800
     await sleep(holdMs);
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyStr, code, windowsVirtualKeyCode: vk, modifiers }, sessionId);
   };
+  const keyEvent = (type, keyStr, code, vk, modifiers = 0, autoRepeat = false) =>
+    cdp.send("Input.dispatchKeyEvent", { type, key: keyStr, code, windowsVirtualKeyCode: vk, modifiers, autoRepeat }, sessionId);
   const checkClean = async label => {
     const st = await evalJs("window.__gravity ? { s: window.__gravity.status, f: window.__gravity.failure, r: window.__gravity.rejections } : null");
     assert(st && st.s !== "failed", `${label}: failed: ${st?.f}`);
@@ -366,7 +425,7 @@ async function openGravityPage(browser, origin, args, width = 1280, height = 800
     cdp.listeners.splice(cdp.listeners.indexOf(listener), 1);
     await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
   };
-  return { evalJs, waitOutput, screenshot, resize, mouse, wheel, key, checkClean, close, problems };
+  return { evalJs, waitOutput, screenshot, resize, mouse, wheel, key, keyEvent, checkClean, close, problems };
 }
 
 async function main() {
@@ -383,7 +442,7 @@ async function main() {
     console.log("[verbatim] PASS: orbit.titan and textures.titan byte-identical to Three.js reference");
   }
   // 2. Zero custom Wasm imports check on gravity-assist.wasm
-  const wasmPath = join(BROWSER_WWW, "gravity-assist.wasm");
+  const wasmPath = join(opts.browserWww, "gravity-assist.wasm");
   const wasmBytes = await readFile(wasmPath);
   const mod = await WebAssembly.compile(wasmBytes);
   const imports = WebAssembly.Module.imports(mod);
@@ -395,7 +454,7 @@ async function main() {
   const nativeTitanPath = opts.cuiProvider ? `${opts.cuiProvider};${opts.gpuProvider};;` : `${opts.gpuProvider};;`;
   const x11ShotPath = join(opts.shotsDir, "gravity-x11-240.png");
   const x11Out = execFileSync("xvfb-run", [
-    "-a", "-s", "-screen 0 1280x800x24", NATIVE_BIN,
+    "-a", "-s", "-screen 0 1280x800x24", opts.nativeBin,
     "--preset=1", "--launch", "--steps=240", "--freeze", "--opengl",
   ], {
     env: {
@@ -410,13 +469,14 @@ async function main() {
     encoding: "utf8",
   });
   const x11Tel = parseTelemetry(x11Out, "frozen");
+  assertOracle(x11Tel, PRESET1_240_ORACLE, "X11-240");
   const x11Img = decodePng(await readFile(x11ShotPath));
   const x11Probes = probeGravityImage(x11Img, "X11-240");
-  console.log(`[X11-240] PASS: ${x11Tel.hud} (steps=${x11Tel.steps} t=${x11Tel.t} pos=${x11Tel.pos}) probes=${JSON.stringify(x11Probes)}`);
+  console.log(`[X11-240] PASS: oracle match ${x11Tel.hud} (steps=${x11Tel.steps} t=${x11Tel.t} pos=${x11Tel.pos}) probes=${JSON.stringify(x11Probes)}`);
 
   // Paused plan mode check (`dirty = false` skips redundant GPU renders)
   const planOut = execFileSync("xvfb-run", [
-    "-a", "-s", "-screen 0 1280x800x24", NATIVE_BIN,
+    "-a", "-s", "-screen 0 1280x800x24", opts.nativeBin,
     "--preset=1", "--plan", "--frames=10", "--opengl",
   ], {
     env: {
@@ -431,7 +491,6 @@ async function main() {
   const planTel = parseTelemetry(planOut, "done");
   assert(planTel.phase === "PLAN" && planTel.renders <= 3, `Plan mode rendered too many times: ${JSON.stringify(planTel)}`);
   console.log(`[X11-plan-idle] PASS: phase=PLAN renders=${planTel.renders} over 10 frames (dirty=false working)`);
-
   // 4. Native Wayland cage 240 steps
   const wlShotPath = join(opts.shotsDir, "gravity-wayland-240.png");
   const xdg = await mkdtemp(join(tmpdir(), "grav-wl-"));
@@ -439,7 +498,7 @@ async function main() {
   try {
     wlOut = execFileSync("cage", [
       "--", "sh", "-c",
-      `unset DISPLAY; TITAN_PATH_0_6='${nativeTitanPath}' LIBGL_ALWAYS_SOFTWARE=1 CUI_RENDERER=opengl CUI_SCALE=1 CUI_SCREENSHOT='${wlShotPath}' CUI_SCREENSHOT_FRAMES=5 '${NATIVE_BIN}' --preset=1 --launch --steps=240 --freeze --opengl`,
+      `unset DISPLAY; TITAN_PATH_0_6='${nativeTitanPath}' LIBGL_ALWAYS_SOFTWARE=1 CUI_RENDERER=opengl CUI_SCALE=1 CUI_SCREENSHOT='${wlShotPath}' CUI_SCREENSHOT_FRAMES=5 '${opts.nativeBin}' --preset=1 --launch --steps=240 --freeze --opengl`,
     ], {
       env: { ...process.env, WLR_BACKENDS: "headless", WLR_LIBINPUT_NO_DEVICES: "1", XDG_RUNTIME_DIR: xdg },
       encoding: "utf8",
@@ -448,33 +507,31 @@ async function main() {
     await rm(xdg, { recursive: true, force: true });
   }
   const wlTel = parseTelemetry(wlOut, "frozen");
+  assertOracle(wlTel, PRESET1_240_ORACLE, "Wayland-240");
   const wlImg = decodePng(await readFile(wlShotPath));
   const wlProbes = probeGravityImage(wlImg, "Wayland-240");
-  assert(wlTel.hud === x11Tel.hud && wlTel.pos === x11Tel.pos && wlTel.vel === x11Tel.vel && wlTel.t === x11Tel.t,
-    `Wayland vs X11 telemetry mismatch:\n  X11=${JSON.stringify(x11Tel)}\n  WL =${JSON.stringify(wlTel)}`);
-  console.log(`[Wayland-240] PASS: exact telemetry match to X11, probes=${JSON.stringify(wlProbes)}`);
+  console.log(`[Wayland-240] PASS: exact oracle match, probes=${JSON.stringify(wlProbes)}`);
 
   // 5. Chromium 156 WebGL2 acceptance suite
-  const server = await serveDir(BROWSER_WWW);
+  const server = await serveDir(opts.browserWww);
   const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await startChrome(opts.chrome);
   try {
     console.log(`browser: ${(await browser.cdp.send("Browser.getVersion")).product}`);
 
-    // 5a. Deterministic 240-step frozen telemetry + pixel probes + parity with X11/Wayland
+    // 5a. Deterministic 240-step frozen telemetry + pixel probes + parity with fixed oracle
     {
       const page = await openGravityPage(browser, origin, ["--preset=1", "--launch", "--steps=240", "--freeze"]);
       try {
         const res = await page.waitOutput(/gravity: frozen [^\n]+/);
         const brTel = parseTelemetry(res.out, "frozen");
-        assert(brTel.hud === x11Tel.hud && brTel.pos === x11Tel.pos && brTel.vel === x11Tel.vel && brTel.t === x11Tel.t,
-          `Browser vs X11 telemetry mismatch:\n  X11=${JSON.stringify(x11Tel)}\n  BR =${JSON.stringify(brTel)}`);
+        assertOracle(brTel, PRESET1_240_ORACLE, "Browser-240");
         await sleep(300);
         const brShotPath = join(opts.shotsDir, "gravity-browser-240.png");
         const brImg = await page.screenshot(brShotPath);
         const brProbes = probeGravityImage(brImg, "Browser-240");
         await page.checkClean("Browser-240");
-        console.log(`[Browser-240] PASS: exact 240-step telemetry match across X11/Wayland/Chromium, probes=${JSON.stringify(brProbes)}`);
+        console.log(`[Browser-240] PASS: exact 240-step oracle match across X11/Wayland/Chromium, probes=${JSON.stringify(brProbes)}`);
       } finally {
         await page.close();
       }
@@ -484,53 +541,115 @@ async function main() {
     {
       const page = await openGravityPage(browser, origin, ["--preset=1", "--launch", "--steps=180", "--guide", "--freeze"]);
       try {
-        await page.waitOutput(/gravity: frozen [^\n]+/);
+        const res = await page.waitOutput(/gravity: frozen [^\n]+/);
+        const br180 = parseTelemetry(res.out, "frozen");
+        assertOracle(br180, PRESET1_180_ORACLE, "Browser-180-guide");
         await sleep(300);
         await page.screenshot(join(opts.shotsDir, "gravity-browser-180-guide.png"));
         await page.checkClean("Browser-180-guide");
-        console.log("[Browser-180-guide] PASS");
+        console.log("[Browser-180-guide] PASS (exact step-180 oracle match)");
       } finally {
         await page.close();
       }
     }
 
-    // 5c. Trusted input (click, drag orbit, wheel zoom, arrow orbit, Space burn, `?` Help open/close + focus restore) & resize
+    // 5c. Trusted input (drag, wheel, arrows, Space burn, repeat suppression, drag-through,
+    //     held-release Burn +dv without extra pulse, `?` Help open/close + focus restore) & resize
     {
       const page = await openGravityPage(browser, origin, ["--preset=1", "--launch", "--input-log"]);
       try {
         await page.waitOutput(/gravity: device 1 /);
-        await sleep(250);
-        // Click 3D viewport (right of HUD column) to focus browser canvas & viewport
+        const rectRes = await page.waitOutput(/gravity: ui burn_rect=([\d.]+),([\d.]+),([\d.]+),([\d.]+) retro_rect=([\d.]+),([\d.]+),([\d.]+),([\d.]+)/);
+        const burnRect = {
+          x: Number(rectRes.match[1]), y: Number(rectRes.match[2]),
+          w: Number(rectRes.match[3]), h: Number(rectRes.match[4]),
+        };
+        const burnCx = Math.round(burnRect.x + burnRect.w * 0.5);
+        const burnCy = Math.round(burnRect.y + burnRect.h * 0.5);
+        await sleep(150);
+
+        // Drag-through from viewport across Burn +dv must NOT engage burn or trigger tap pulse.
+        await page.mouse("mouseMoved", 560, burnCy, "none", 0, 0);
+        await page.mouse("mousePressed", 560, burnCy, "left", 1, 1);
+        await sleep(60);
+        await page.mouse("mouseMoved", burnCx, burnCy, "left", 0, 1);
+        await sleep(150);
+        await page.mouse("mouseReleased", burnCx, burnCy, "left", 1, 0);
+        await sleep(120);
+        const afterDragThrough = await page.evalJs("window.__gravity.out.join('')");
+        assert(!/gravity: input btn=burn/.test(afterDragThrough),
+          `drag-through unexpectedly activated Burn +dv:\n${afterDragThrough}`);
+        assert(/gravity: input drag /.test(afterDragThrough),
+          `expected viewport drag log during drag-through:\n${afterDragThrough}`);
+
+        // Held pointer burn on Burn +dv: engages on press over button, stops immediately on release
+        // with pulse=0.00 (no extra TAP_PULSE_SECS appended on release).
+        await page.mouse("mouseMoved", burnCx, burnCy, "none", 0, 0);
+        await sleep(40);
+        await page.mouse("mousePressed", burnCx, burnCy, "left", 1, 1);
+        await page.waitOutput(/gravity: input btn=burn held=true/);
+        await page.waitOutput(/gravity: input burn mode=1 /);
+        await sleep(180);
+        await page.mouse("mouseReleased", burnCx, burnCy, "left", 1, 0);
+        await page.waitOutput(/gravity: input btn=burn held=false/);
+        const afterHeldRelease = await page.waitOutput(/gravity: input btn=burn held=false[\s\S]*gravity: input burn mode=0 pulse=0\.00 /);
+        assert(!/gravity: input btn=burn pulse/.test(afterHeldRelease.out),
+          `held Burn +dv release unexpectedly added TAP_PULSE_SECS:\n${afterHeldRelease.out}`);
+
+        // Re-focus 3D viewport, then test wheel zoom, arrow orbit, and Space burn.
         await page.mouse("mouseMoved", 860, 420, "none", 0, 0);
         await page.mouse("mousePressed", 860, 420, "left", 1, 1);
+        await sleep(50);
+        await page.mouse("mouseReleased", 860, 420, "left", 1, 0);
         await sleep(60);
-        await page.mouse("mouseMoved", 960, 360, "left", 0, 1);
-        await sleep(60);
-        await page.mouse("mouseReleased", 960, 360, "left", 1, 0);
-        await page.waitOutput(/gravity: input drag /);
 
-        // Wheel zoom over viewport
         await page.wheel(860, 420, 0, -120);
         await page.waitOutput(/gravity: input wheel /);
 
-        // Arrow key camera orbit
         await page.key("ArrowRight", "ArrowRight", 39, 0, 120);
         await page.waitOutput(/gravity: input arrow /);
 
-        // Space prograde burn (consumes fuel)
-        await page.key(" ", "Space", 32, 0, 260);
+        await page.key(" ", "Space", 32, 0, 220);
         await page.waitOutput(/gravity: input burn mode=1 /);
 
-        // Open Help sheet via `?` (Shift+Slash, modifier 8 = Shift in CDP)
-        await page.key("?", "Slash", 191, 8, 60);
+        // OS key-repeat suppression on Enter: 1 initial keyDown + 3 repeats -> exactly 1 launch.
+        await page.keyEvent("keyDown", "Enter", "Enter", 13, 0, false);
+        await sleep(50);
+        await page.keyEvent("keyDown", "Enter", "Enter", 13, 0, true);
+        await sleep(40);
+        await page.keyEvent("keyDown", "Enter", "Enter", 13, 0, true);
+        await sleep(40);
+        await page.keyEvent("keyDown", "Enter", "Enter", 13, 0, true);
+        await sleep(60);
+        await page.keyEvent("keyUp", "Enter", "Enter", 13, 0, false);
+        await sleep(80);
+        const afterEnterRepeat = await page.evalJs("window.__gravity.out.join('')");
+        const enterMatches = afterEnterRepeat.match(/gravity: input key=enter/g) ?? [];
+        assert(enterMatches.length === 1,
+          `Enter repeat fired ${enterMatches.length} times (expected 1):\n${afterEnterRepeat}`);
+
+        // OS key-repeat suppression on `?` Help sheet toggle: 1 keyDown + 3 repeats -> opened once, not toggled closed.
+        await page.keyEvent("keyDown", "?", "Slash", 191, 8, false);
         await page.waitOutput(/gravity: input help=opened-key/);
-        await sleep(300);
+        await sleep(50);
+        await page.keyEvent("keyDown", "?", "Slash", 191, 8, true);
+        await sleep(40);
+        await page.keyEvent("keyDown", "?", "Slash", 191, 8, true);
+        await sleep(40);
+        await page.keyEvent("keyDown", "?", "Slash", 191, 8, true);
+        await sleep(80);
+        await page.keyEvent("keyUp", "?", "Slash", 191, 8, false);
+        await sleep(120);
+        const afterHelpRepeat = await page.evalJs("window.__gravity.out.join('')");
+        const openMatches = afterHelpRepeat.match(/gravity: input help=opened-key/g) ?? [];
+        const closeMatches = afterHelpRepeat.match(/gravity: input help=closed-key/g) ?? [];
+        assert(openMatches.length === 1 && closeMatches.length === 0,
+          `? repeat toggled Help sheet (opened=${openMatches.length}, closed=${closeMatches.length}):\n${afterHelpRepeat}`);
         const helpImg = await page.screenshot(join(opts.shotsDir, "gravity-browser-help.png"));
-        // Help sheet sits on the right side (x ~ 1100, y ~ 400): must differ from dark space background
         const sheetPx = patchMean(helpImg, 1080, 300, 4);
         assert(sheetPx[0] > 18 || sheetPx[1] > 18 || sheetPx[2] > 18, `Help sheet not visible on right: ${sheetPx}`);
 
-        // Close Help sheet via `?` and verify focus returns to viewport without clicking
+        // Close Help sheet via fresh `?` press and verify focus returns to viewport without clicking.
         await page.key("?", "Slash", 191, 8, 60);
         await page.waitOutput(/gravity: input help=closed-key/);
         await sleep(200);
@@ -545,31 +664,39 @@ async function main() {
         await page.resize(1280, 800);
         await sleep(200);
         await page.checkClean("Browser-input+help+resize");
-        console.log("[Browser-input+help+resize] PASS (drag, wheel, arrows, Space burn, ? Help open/close + focus restore, resize)");
+        console.log("[Browser-input+help+resize] PASS (drag-through, held-release, repeat suppression, wheel, arrows, Space burn, ? Help + focus restore, resize)");
       } finally {
         await page.close();
       }
     }
 
-    // 5d. Mid-flight WEBGL_lose_context -> device 2 recovery continuing the exact same trajectory
+    // 5d. Mid-flight WEBGL_lose_context -> device 2 recovery matching uninterrupted oracle at step 223
     {
-      const page = await openGravityPage(browser, origin, ["--preset=1", "--launch", "--steps=140"]);
+      const page = await openGravityPage(browser, origin, ["--preset=1", "--launch", "--steps=80"], 1280, 800, true);
       try {
-        await page.waitOutput(/gravity: device 1 /);
-        await sleep(200);
+        const dev1Res = await page.waitOutput(/gravity: device 1 frame=\d+ steps=(\d+) /);
+        const dev1Steps = Number(dev1Res.match[1]);
+        assert(dev1Steps >= 80 && dev1Steps < 200, `unexpected device 1 step count: ${dev1Steps}`);
         const beforeLoss = await page.screenshot();
-        await page.evalJs("window.__lose = window.__gravity.gl().getExtension('WEBGL_lose_context'); window.__lose.loseContext(); true");
-        await sleep(350);
+        await page.evalJs("window.__lose = window.__testWebgl2.getExtension('WEBGL_lose_context'); window.__lose.loseContext(); true");
+        await sleep(250);
         await page.screenshot(join(opts.shotsDir, "gravity-browser-loss-lost.png"));
         await page.evalJs("window.__lose.restoreContext(); true");
-        await page.waitOutput(/gravity: device 2 /);
-        await sleep(400);
+        const dev2Res = await page.waitOutput(/gravity: device 2 frame=\d+ steps=(\d+) /);
+        const dev2Steps = Number(dev2Res.match[1]);
+        assert(dev2Steps >= dev1Steps && dev2Steps < 223,
+          `device 2 did not resume mid-flight (dev1Steps=${dev1Steps}, dev2Steps=${dev2Steps})`);
+        const settledRes = await page.waitOutput(/gravity: settled [^\n]+/, 30000);
+        const settledTel = parseTelemetry(settledRes.out, "settled");
+        assert(settledTel.devices === 2, `expected settled telemetry on device 2, got devices=${settledTel.devices}`);
+        assertOracle(settledTel, PRESET1_240_ORACLE, "Browser-loss-settled");
+        await sleep(200);
         const afterRestore = await page.screenshot(join(opts.shotsDir, "gravity-browser-restored.png"));
         const restoredProbes = probeGravityImage(afterRestore, "Browser-restored");
         const changed = diffCount(beforeLoss, afterRestore, 360, 40, 1240, 760);
         assert(changed > 100, `scene did not continue animating after context restore (changed=${changed} px)`);
         await page.checkClean("Browser-loss-recovery");
-        console.log(`[Browser-loss-recovery] PASS (device 2 rebuilt mid-flight, trajectory continued, changed=${changed} px, probes=${JSON.stringify(restoredProbes)})`);
+        console.log(`[Browser-loss-recovery] PASS (device 2 rebuilt mid-flight at step ${dev2Steps}, settled matches step-223 oracle identically, changed=${changed} px, probes=${JSON.stringify(restoredProbes)})`);
       } finally {
         await page.close();
       }

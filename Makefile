@@ -14,12 +14,14 @@
 #   make gen-check             fail when web/*.bindings.mjs are stale, or the browser backend and
 #                              the .d.ts grants disagree on the members invoked
 #   make audit-linux           linux: the provider needs no GL, EGL or window-system library
-#   make cui-test [DISPLAYS=x11,wayland] [TEST_ARGS=...]
+#   make cui-test [DISPLAYS=...] [TEST_ARGS=...]
 #                              the gpu.cui suites and the issue #1 acceptance scene on a real
-#                              cui.app.App, under a private Xvfb and a private headless cage
-#   make examples              examples/viewport-demo and examples/gpu-only
-#   make consumer              examples/gpu-only against the built provider alone (no cui), dynamic
-#                              and --static
+#                              cui.app.App (linux: x11,wayland; macos: cocoa; windows: win32)
+#   make examples              native examples: viewport-demo, gpu-only, and gravity-assist
+#   make browser-examples      browser example: gravity-assist under <out>/examples/gravity-assist/www
+#   make gravity-test          build native + browser gravity-assist and run verify-gravity.mjs
+#   make consumer              examples/gpu-only against the built provider + titan-only lib dir (no cui),
+#                              dynamic and --static
 #
 # gpu.cui imports cui: CUI=<dir> (CUI_BROWSER=<dir> for --target browser) names a titan-cui
 # provider directory, else cui must be installed in the SDK tree.
@@ -28,6 +30,7 @@
 
 LUA ?= lua
 TITANC ?= titanc
+NODE ?= node
 TITAN_JOBS ?= 4
 BUILD ?= build
 OUTPUT ?=
@@ -37,8 +40,7 @@ CHROME ?=
 CUI_WEBGL ?=
 CUI ?=
 CUI_BROWSER ?=
-DISPLAYS ?= x11,wayland
-
+DISPLAYS ?=
 BUILD_GPU0 = $(LUA) scripts/build_gpu.lua --titanc "$(TITANC)" --jobs $(TITAN_JOBS) \
 	$(if $(OUTPUT),--output "$(OUTPUT)",--root "$(BUILD)")
 BUILD_GPU = $(BUILD_GPU0) $(if $(CUI),--cui "$(CUI)")
@@ -46,7 +48,7 @@ BUILD_GPU_BROWSER = $(BUILD_GPU0) $(if $(CUI_BROWSER),--cui "$(CUI_BROWSER)")
 BROWSER_OPTS = $(if $(CHROME),--chrome "$(CHROME)") $(if $(CUI_WEBGL),--cui-webgl "$(CUI_WEBGL)")
 
 .PHONY: all build browser lint lint-browser tests test browser-tests browser-test gen gen-check audit-linux \
-	cui-tests cui-test examples consumer doc-check clean
+	cui-tests cui-test examples browser-examples gravity-test consumer doc-check clean
 
 all: build
 
@@ -87,14 +89,19 @@ cui-tests:
 	$(BUILD_GPU) cui-tests
 
 cui-test:
-	$(BUILD_GPU) cui-test --display $(DISPLAYS) $(if $(TEST_ARGS),-- $(TEST_ARGS))
+	$(BUILD_GPU) cui-test $(if $(DISPLAYS),--display $(DISPLAYS)) $(if $(TEST_ARGS),-- $(TEST_ARGS))
 
 examples:
 	$(BUILD_GPU) examples
 
+browser-examples:
+	$(BUILD_GPU_BROWSER) examples --target browser
+
+gravity-test: examples browser-examples
+	$(NODE) examples/gravity-assist/verify-gravity.mjs $(if $(CUI),--cui-provider "$(CUI)") $(if $(CHROME),--chrome "$(CHROME)")
+
 consumer: build examples
 	$(BUILD_GPU) consumer
-
 doc-check:
 	$(LUA) scripts/doc_check.lua --titanc "$(TITANC)" \
 		$(if $(CUI),--cui "$(CUI)") $(if $(CUI_BROWSER),--cui-browser "$(CUI_BROWSER)")
