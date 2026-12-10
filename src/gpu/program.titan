@@ -1,0 +1,171 @@
+-- Contributor of `gpu`: linking a pipeline's program and checking it against its declaration.
+
+-- The program reads exactly what the pipeline declares: attributes from its layouts (layout
+-- attributes the shaders ignore are allowed), exactly the declared uniform blocks with the
+-- declared sizes, and outside blocks only the declared 2D samplers. Returns the active index
+-- of each declared block, in declaration order.
+local function check_program(be: Backend, program: Handle, names: {string}, blocks: const {UniformBlock},
+                             samplers: const {string}): {integer}
+  const anames, atypes = be_program_attributes(be, program)
+  for i = 1, #anames do
+    const n = anames[i]
+    if strings.sub(n, 1, 3) ~= "gl_" then
+      if index_of(names, n) == 0 then
+        fail("gpu.shader", "create_pipeline: the vertex stage reads attribute " .. n .. ", which no layout provides")
+      end
+      const t = atypes[i]
+      if t ~= GL_FLOAT and t ~= GL_FLOAT_VEC2 and t ~= GL_FLOAT_VEC3 and t ~= GL_FLOAT_VEC4 then
+        fail("gpu.shader", "create_pipeline: attribute " .. n .. " is not a float, vec2, vec3 or vec4")
+      end
+    end
+  end
+  const bnames, bsizes = be_program_blocks(be, program)
+  const order: {integer} = {}
+  for i = 1, #blocks do
+    const want = blocks[i]
+    const at = index_of(bnames, want.name)
+    if at == 0 then
+      fail("gpu.shader", "create_pipeline: the shaders do not read uniform block " .. want.name
+        .. " (declare only the blocks they use)")
+    end
+    if round16(bsizes[at]) ~= round16(want.byte_size) then
+      fail("gpu.shader", strings.format("create_pipeline: uniform block %s is %d bytes in the shaders, %d declared",
+                                        want.name, bsizes[at], want.byte_size))
+    end
+    order[i] = at - 1
+  end
+  for i = 1, #bnames do
+    local declared = false
+    for j = 1, #blocks do
+      if blocks[j].name == bnames[i] then declared = true end
+    end
+    if not declared then fail("gpu.shader", "create_pipeline: uniform block " .. bnames[i] .. " is not declared") end
+  end
+  const unames, utypes, usizes, ublocks = be_program_uniforms(be, program)
+  for i = 1, #unames do
+    if ublocks[i] < 0 then
+      const n = unames[i]
+      if index_of(samplers, n) == 0 then
+        fail("gpu.shader", "create_pipeline: uniform " .. n .. " is outside a uniform block and not a declared sampler")
+      end
+      if utypes[i] ~= GL_SAMPLER_2D or usizes[i] ~= 1 then
+        fail("gpu.shader", "create_pipeline: sampler " .. n .. " is not a single sampler2D")
+      end
+    end
+  end
+  for i = 1, #samplers do
+    local found = false
+    for j = 1, #unames do
+      if unames[j] == samplers[i] and ublocks[j] < 0 then found = true end
+    end
+    if not found then
+      fail("gpu.shader", "create_pipeline: the shaders do not read sampler " .. samplers[i]
+        .. " (declare only the samplers they use)")
+    end
+  end
+  return order
+end
+
+--- A pipeline.
+-- @param shader The stages (only read now: closing it later keeps the pipeline working).
+-- @param vertices Per-vertex attributes (buffer of `Pass:set_vertices`, locations first).
+-- @param instances Per-instance attributes (buffer of `Pass:set_instances`).
+-- @param uniform_blocks Block `i` reads the buffer of `Pass:set_uniforms(i - 1, ...)`.
+-- @param samplers Sampler `i` reads `Pass:set_texture(i - 1, ...)`.
+-- @param blend Default `BLEND_OPAQUE`.
+-- @param depth_test Test depth (default false); `depth_write` (default false) needs it on.
+-- @param depth_compare Default `COMPARE_LESS_EQUAL`.
+-- @param cull Default `CULL_NONE`.
+-- @param topology Default `TOPOLOGY_TRIANGLES`.
+-- @param stencil Stencil state (default: none).
+-- @param color_write Write color (default true); false for stencil- or depth-only passes,
+--   which then leave every channel of the target unchanged.
+function Device:create_pipeline(shader: Shader, vertices: VertexLayout?, instances: VertexLayout?,
+                                uniform_blocks: (const? {UniformBlock})?, samplers: (const? {string})?, blend: Blend?,
+                                depth_test: boolean?, depth_write: boolean?, depth_compare: integer?,
+                                cull: integer?, topology: integer?, stencil: Stencil?,
+                                color_write: boolean?): Pipeline
+  if shader.dev ~= self then fail("gpu.device", "create_pipeline: the shader belongs to another device") end
+  if shader.closed then fail("gpu.closed", "create_pipeline: shader used after close") end
+  const names: {string} = {}
+  add_names(names, vertices)
+  if instances ~= nil and #instances.attributes == 0 then
+    fail("gpu.range", "create_pipeline: an instance layout needs attributes")
+  end
+  add_names(names, instances)
+  if #names > self.caps.max_vertex_attributes then
+    fail("gpu.range", "create_pipeline: at most " .. self.caps.max_vertex_attributes .. " attributes")
+  end
+  const blocks: {UniformBlock} = {}
+  if uniform_blocks ~= nil then
+    for i = 1, #uniform_blocks do
+      const b = uniform_blocks[i]
+      if #b.name == 0 or b.byte_size < 1 or b.byte_size > self.caps.max_uniform_block_size then
+        fail("gpu.range", "create_pipeline: uniform block sizes are 1 .. " .. self.caps.max_uniform_block_size)
+      end
+      for j = 1, #blocks do
+        if blocks[j].name == b.name then fail("gpu.range", "create_pipeline: two uniform blocks named " .. b.name) end
+      end
+      blocks[#blocks + 1] = UniformBlock { name = b.name, byte_size = b.byte_size }
+    end
+  end
+  if #blocks > self.caps.max_uniform_slots then
+    fail("gpu.range", "create_pipeline: at most " .. self.caps.max_uniform_slots .. " uniform blocks")
+  end
+  const units: {string} = {}
+  if samplers ~= nil then
+    for i = 1, #samplers do
+      if #samplers[i] == 0 or index_of(units, samplers[i]) ~= 0 then
+        fail("gpu.range", "create_pipeline: sampler names are distinct and not empty")
+      end
+      units[#units + 1] = samplers[i]
+    end
+  end
+  if #units > self.caps.max_sampler_slots then
+    fail("gpu.range", "create_pipeline: at most " .. self.caps.max_sampler_slots .. " samplers")
+  end
+  const compare = depth_compare or COMPARE_LESS_EQUAL
+  const faces = cull or CULL_NONE
+  const mode = topology or TOPOLOGY_TRIANGLES
+  if compare < COMPARE_NEVER or compare > COMPARE_ALWAYS then fail("gpu.range", "create_pipeline: unknown comparison") end
+  if faces < CULL_NONE or faces > CULL_FRONT then fail("gpu.range", "create_pipeline: unknown cull mode") end
+  if mode < TOPOLOGY_TRIANGLES or mode > TOPOLOGY_LINE_STRIP then
+    fail("gpu.range", "create_pipeline: unknown topology")
+  end
+  const frozen_blocks = blocks as const {UniformBlock}
+  const frozen_units = units as const {string}
+  const ticket = self:enter("create_pipeline")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then self:rollback(staged) end
+  self:drain_errors()
+  const program = self:make(staged, KIND_PROGRAM, be_create(self.be, KIND_PROGRAM), "create_pipeline")
+  const log? = be_program_link(self.be, program.handle, shader.vs.handle, shader.fs.handle, names)
+  if log ~= nil then fail("gpu.shader", "create_pipeline: the program did not link:\n" .. log) end
+  const order = check_program(self.be, program.handle, names, frozen_blocks, frozen_units)
+  be_program_bind(self.be, program.handle, order, frozen_units)
+  const vao = self:make(staged, KIND_VERTEX_ARRAY, be_create(self.be, KIND_VERTEX_ARRAY), "create_pipeline")
+  self:commit(staged, "create_pipeline")
+  committed = true
+  return Pipeline { dev = self, program = program, vao = vao, vertices = vertices, instances = instances,
+                    blocks = frozen_blocks, samplers = frozen_units, blend = blend or BLEND_OPAQUE,
+                    depth_test = depth_test == true, depth_write = depth_write == true, depth_compare = compare,
+                    cull = faces, topology = mode, stencil = stencil, color_write = color_write ~= false,
+                    closed = false }
+end
+
+--- Whether `close` ran (or the device was closed).
+function Pipeline:is_closed(): boolean
+  return self.closed or self.dev.closed
+end
+
+--- Idempotent; never raises.
+function Pipeline:close()
+  if self.closed then return end
+  self.closed = true
+  self.dev:forget_object()
+  self.dev:discard(self.vao)
+  self.dev:discard(self.program)
+end

@@ -1,0 +1,232 @@
+-- Contributor of `gpu`: staging arrays and buffers.
+
+--- `count` 32-bit floats the device reads in place (vertices, uniform blocks). Starts zeroed.
+record Floats
+  local const data: owned float[]
+  --- Number of floats.
+  const count: integer
+end
+
+--- Zeroed floats.
+function floats(count: integer): Floats
+  if count < 1 or count > MAX_INT // 4 then fail("gpu.range", "floats: count must be 1 .. 536870911") end
+  const data: owned float[] = foreign float.new_array(count)
+  return Floats { data = data, count = count }
+end
+
+local function Floats:check(index: integer, n: integer)
+  if index < 0 or index > self.count - n then
+    fail("gpu.range", strings.format("Floats: index %d (+%d) is outside 0 .. %d", index, n - 1, self.count - 1))
+  end
+end
+
+--- Stores one float at 0-based `index`.
+function Floats:set(index: integer, v: float)
+  self:check(index, 1)
+  self.data[index] = v
+end
+
+--- Stores two floats from 0-based `index`.
+function Floats:set2(index: integer, a: float, b: float)
+  self:check(index, 2)
+  self.data[index] = a
+  self.data[index + 1] = b
+end
+
+--- Stores three floats from 0-based `index`.
+function Floats:set3(index: integer, a: float, b: float, c: float)
+  self:check(index, 3)
+  self.data[index] = a
+  self.data[index + 1] = b
+  self.data[index + 2] = c
+end
+
+--- Stores four floats from 0-based `index`.
+function Floats:set4(index: integer, a: float, b: float, c: float, d: float)
+  self:check(index, 4)
+  self.data[index] = a
+  self.data[index + 1] = b
+  self.data[index + 2] = c
+  self.data[index + 3] = d
+end
+
+--- Stores 16 floats (a column-major matrix) from 0-based `index`.
+function Floats:set_mat4(index: integer, m: const? {float})
+  if #m ~= 16 then fail("gpu.range", "Floats:set_mat4: the matrix must have 16 floats") end
+  self:check(index, 16)
+  for i = 1, 16 do self.data[index + i - 1] = m[i] end
+end
+
+--- The float at 0-based `index`.
+function Floats:get(index: integer): float
+  self:check(index, 1)
+  return self.data[index]
+end
+
+--- `count` 32-bit unsigned indices for `Buffer:write_indices`. Starts zeroed.
+record Indices
+  local const data: owned unsigned int[]
+  --- Number of indices.
+  const count: integer
+end
+
+--- Zeroed indices.
+function indices(count: integer): Indices
+  if count < 1 or count > MAX_INT // 4 then fail("gpu.range", "indices: count must be 1 .. 536870911") end
+  const data: owned unsigned int[] = foreign unsigned int.new_array(count)
+  return Indices { data = data, count = count }
+end
+
+local function Indices:check(index: integer, n: integer)
+  if index < 0 or index > self.count - n then
+    fail("gpu.range", strings.format("Indices: index %d (+%d) is outside 0 .. %d", index, n - 1, self.count - 1))
+  end
+end
+
+local function check_index_value(v: integer)
+  if v < 0 or v > 0xFFFFFFFF then fail("gpu.range", "Indices: an index is 0 .. 4294967295") end
+end
+
+--- Stores one index at 0-based `index`.
+function Indices:set(index: integer, v: integer)
+  self:check(index, 1)
+  check_index_value(v)
+  self.data[index] = v
+end
+
+--- Stores three indices (a triangle) from 0-based `index`.
+function Indices:set3(index: integer, a: integer, b: integer, c: integer)
+  self:check(index, 3)
+  check_index_value(a)
+  check_index_value(b)
+  check_index_value(c)
+  self.data[index] = a
+  self.data[index + 1] = b
+  self.data[index + 2] = c
+end
+
+--- The index at 0-based `index`.
+function Indices:get(index: integer): integer
+  self:check(index, 1)
+  return self.data[index]
+end
+
+--- GPU memory for vertices, 32-bit indices, or std140 uniform blocks. Index buffers start
+-- zeroed (index 0 everywhere) and take only `write_indices`.
+record Buffer
+  local const dev: Device
+  local const res: Resource
+  --- `BUFFER_VERTEX`, `BUFFER_INDEX` or `BUFFER_UNIFORM`.
+  const kind: integer
+  --- Size in bytes.
+  const byte_size: integer
+  -- Index buffers: the largest index stored (0 at creation: the buffer starts zeroed).
+  local max_index: integer
+  local closed: boolean
+end
+
+--- A buffer of `byte_size` bytes (a positive multiple of 4).
+-- @param dynamic Rewritten often (a usage hint).
+function Device:create_buffer(kind: integer, byte_size: integer, dynamic: boolean?): Buffer
+  if kind < BUFFER_VERTEX or kind > BUFFER_UNIFORM then fail("gpu.kind", "create_buffer: unknown buffer kind") end
+  if byte_size < 4 or byte_size > MAX_INT or byte_size % 4 ~= 0 then
+    fail("gpu.range", "create_buffer: byte_size must be a multiple of 4 in 4 .. 2147483644")
+  end
+  const ticket = self:enter("create_buffer")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then self:rollback(staged) end
+  self:drain_errors()
+  const res = self:make(staged, KIND_BUFFER, be_create(self.be, KIND_BUFFER), "create_buffer")
+  be_buffer_storage(self.be, kind, res.handle, byte_size, dynamic == true, kind == BUFFER_INDEX)
+  self:commit(staged, "create_buffer")
+  committed = true
+  return Buffer { dev = self, res = res, kind = kind, byte_size = byte_size, max_index = 0, closed = false }
+end
+
+local function Buffer:check_range(op: string, offset: integer, n: integer)
+  if self.closed then fail("gpu.closed", op .. ": buffer used after close") end
+  if offset < 0 or offset > self.byte_size or n > self.byte_size - offset then
+    fail("gpu.range", op .. ": the range is outside the buffer")
+  end
+  if offset % 4 ~= 0 or n % 4 ~= 0 then fail("gpu.range", op .. ": offset and size are multiples of 4") end
+end
+
+--- Replaces bytes at `offset` (from `string.pack`). Vertex and uniform buffers; not inside a
+-- pass; offset and size are multiples of 4.
+function Buffer:write(offset: integer, bytes: string)
+  if self.kind == BUFFER_INDEX then fail("gpu.kind", "Buffer:write: index buffers take write_indices") end
+  self:check_range("Buffer:write", offset, #bytes)
+  if #bytes == 0 then return end
+  const dev = self.dev
+  const ticket = dev:enter("Buffer:write")
+  defer dev.owner:gl_release(ticket)
+  dev:flush()
+  dev:drain_errors()
+  be_buffer_write(dev.be, self.kind, self.res.handle, offset, bytes)
+  dev:check_errors("Buffer:write")
+  dev:check_epoch("Buffer:write")
+end
+
+local function float_range(data_count: integer, first: integer?, count: integer?, op: string): (integer, integer)
+  const f = first or 0
+  if f < 0 or f > data_count then fail("gpu.range", op .. ": first is outside the data") end
+  const n = count or (data_count - f)
+  if n < 0 or n > data_count - f then fail("gpu.range", op .. ": count is outside the data") end
+  return f, n
+end
+
+--- Replaces `count` floats at byte `offset` from `data[first ...]` (0-based; default: all
+-- from `first`). Vertex and uniform buffers; not inside a pass.
+function Buffer:write_floats(offset: integer, data: Floats, first: integer?, count: integer?)
+  if self.kind == BUFFER_INDEX then fail("gpu.kind", "Buffer:write_floats: index buffers take write_indices") end
+  const f, n = float_range(data.count, first, count, "Buffer:write_floats")
+  self:check_range("Buffer:write_floats", offset, n * 4)
+  if n == 0 then return end
+  const dev = self.dev
+  const ticket = dev:enter("Buffer:write_floats")
+  defer dev.owner:gl_release(ticket)
+  dev:flush()
+  dev:drain_errors()
+  be_buffer_write_floats(dev.be, self.kind, self.res.handle, offset, data.data, f, n)
+  dev:check_errors("Buffer:write_floats")
+  dev:check_epoch("Buffer:write_floats")
+end
+
+--- Replaces `count` indices at byte `offset` from `data[first ...]` (0-based; default: all
+-- from `first`). Index buffers only; not inside a pass.
+function Buffer:write_indices(offset: integer, data: Indices, first: integer?, count: integer?)
+  if self.kind ~= BUFFER_INDEX then fail("gpu.kind", "Buffer:write_indices: not an index buffer") end
+  const f, n = float_range(data.count, first, count, "Buffer:write_indices")
+  self:check_range("Buffer:write_indices", offset, n * 4)
+  if n == 0 then return end
+  local top = 0
+  for i = f, f + n - 1 do
+    const v: integer = data.data[i]
+    if v > top then top = v end
+  end
+  const dev = self.dev
+  const ticket = dev:enter("Buffer:write_indices")
+  defer dev.owner:gl_release(ticket)
+  dev:flush()
+  dev:drain_errors()
+  be_buffer_write_indices(dev.be, self.kind, self.res.handle, offset, data.data, f, n)
+  dev:check_errors("Buffer:write_indices")
+  dev:check_epoch("Buffer:write_indices")
+  if top > self.max_index then self.max_index = top end
+end
+
+--- Whether `close` ran (or the device was closed).
+function Buffer:is_closed(): boolean
+  return self.closed or self.dev.closed
+end
+
+--- Idempotent; never raises.
+function Buffer:close()
+  if self.closed then return end
+  self.closed = true
+  self.dev:forget_object()
+  self.dev:discard(self.res)
+end

@@ -1,0 +1,32 @@
+-- The internal borrowed-texture constructor `gpu.cui` builds viewport leases with (B4): an
+-- opaque allocation cleared to (0, 0, 0, 1) once, never written or deleted by gpu.
+local egl = import "egl_host"
+local gpu = import "gpu"
+local internal = import "gpu.titan"
+local s = import "gpu_support"
+local test = import "test"
+
+function test_borrowed_texture(_: test.Context)
+  local _, dev = s.fresh(true)
+  -- Stands in for the texture another owner (a CUI Image) made: filled with red.
+  const made_by_host = dev:create_texture(4, 4, s.texels(16, 255, 0, 0, 0))
+  const objects = dev:live_objects()
+  const lent = internal.borrow_texture(dev, made_by_host.handle, 4, 4)
+  test.assert(dev:live_objects() == objects + 1, "a lease counts as an object")
+  const target = dev:create_target(lent)
+  test.assert(target.opaque, "a lease is opaque")
+  s.expect_pixel(dev:read_pixels(target), 4, 0, 0, 0, 0, 0, 255, "a lease starts opaque black")
+  s.expect("gpu.borrowed", function () lent:write(0, 0, 1, 1, s.texels(1, 1, 2, 3, 4)) end, "write to a lease")
+  s.expect("gpu.opaque_mismatch", function () dev:create_target(lent, false, false) end, "plain view of a lease")
+  -- A second view does not clear it again.
+  dev:pass(target, function (_) end, gpu.rgba(0.0, 1.0, 0.0, 0.0))
+  const second = dev:create_target(lent)
+  s.expect_pixel(dev:read_pixels(second), 4, 0, 0, 0, 255, 0, 255, "a second view keeps the picture and alpha 1")
+  -- Ending the lease deletes nothing of the owner's.
+  const deletes = egl.count("glDeleteTextures")
+  lent:close()
+  test.assert(egl.count("glDeleteTextures") == deletes, "a lease never deletes the texture")
+  test.assert(not target:is_usable() and not second:is_usable(), "targets of a lease die with it")
+  dev:close()
+  test.assert(egl.count("glDeleteTextures") == deletes + 1, "only the owner's own texture was deleted")
+end

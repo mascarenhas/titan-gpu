@@ -1,0 +1,334 @@
+-- Contributor of `gpu`: scoped render passes.
+
+--- One render pass: the draws of one `Device:pass` (or `screen_pass`) body. A pass sets every
+-- GL state it depends on when it begins; when the body returns or raises, the context is
+-- handed back in the shared baseline state and released. A `Pass` works only inside its body,
+-- on the Task that opened it, while the device's context lives.
+record Pass
+  local const dev: Device
+  local const target: Target?
+  local const epoch: integer
+  local const coro: coroutine.Coroutine?
+  local const opaque: boolean
+  local const screen: boolean
+  local open: boolean
+  -- Highest texture unit + 1 and uniform slot + 1 bound in this pass (unbound at its end).
+  local units: integer
+  local slots: integer
+  local stencil_ref: integer
+  -- What is bound since the last set_pipeline (which unbinds everything).
+  local pipeline: Pipeline?
+  local vertices: Buffer?
+  local vertex_offset: integer
+  local instances: Buffer?
+  local instance_offset: integer
+  local indices: Buffer?
+  local const uniforms: {Buffer}
+  local const textures: {Texture}
+  local const samplers: {Sampler}
+end
+
+-- Ends a pass (deferred by Device:run): hands the context back in the baseline state, or, when
+-- the context died meanwhile, only forgets what waited. A failed restore after a successful
+-- body poisons the device.
+local function Device:end_pass(pass: Pass, body_ok: boolean)
+  pass.open = false
+  self.in_pass = false
+  if self.owner:gl_epoch() ~= self.epoch then
+    self:drop_all(false)
+    if body_ok then fail("gpu.lost", "pass: the GL context was lost during the pass") end
+    return
+  end
+  local restored = true
+  do
+    be_pass_end(self.be, pass.units, pass.slots, pass.screen)
+  catch
+    restored = false
+  end
+  for i = #self.doomed, 1, -1 do
+    const res = self.doomed[i]
+    self.doomed[i] = nil
+    discard_quietly(self.be, res, true)
+  end
+  if self.closed then self:drop_all(true) end
+  if not restored then
+    self.poisoned = true
+    if body_ok then fail("gpu.poisoned", "pass: the shared GL state could not be restored") end
+  end
+end
+
+local function Device:run(target: Target?, width: integer, height: integer, opaque: boolean, screen: boolean,
+                          body: function(Pass), clear: Color?, clear_depth: boolean, clear_stencil: integer?)
+  if clear_stencil ~= nil and (clear_stencil < 0 or clear_stencil > 0xFF) then
+    fail("gpu.range", "pass: clear_stencil is 0 .. 255")
+  end
+  const ticket = self:enter("pass")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const pass = Pass { dev = self, target = target, epoch = self.epoch, coro = coroutine.running(), opaque = opaque,
+                      screen = screen, open = true, units = 0, slots = 0, stencil_ref = 0, pipeline = nil,
+                      vertices = nil, vertex_offset = 0, instances = nil, instance_offset = 0, indices = nil,
+                      uniforms = {}, textures = {}, samplers = {} }
+  self.in_pass = true
+  local body_ok = false
+  defer self:end_pass(pass, body_ok)
+  local fbo: Handle? = nil
+  if target ~= nil then fbo = target.fbo.handle end
+  be_pass_begin(self.be, fbo, width, height, opaque, clear, clear_depth, clear_stencil)
+  body(pass)
+  body_ok = true
+end
+
+--- Draws into `target`: `body(pass)` issues the draws.
+-- @param clear Clear the color first (an opaque target keeps alpha 1).
+-- @param clear_depth Clear depth to 1 first.
+-- @param clear_stencil Clear stencil to this value (0 .. 255) first.
+function Device:pass(target: Target, body: function(Pass), clear: Color?, clear_depth: boolean?,
+                     clear_stencil: integer?)
+  self:check_target(target, "pass")
+  self:run(target, target.width, target.height, target.opaque, false, body, clear, clear_depth == true, clear_stencil)
+end
+
+--- Draws into the framebuffer the host has bound for drawing (a host that owns the window),
+-- with a `width` x `height` viewport; that binding is left as it was.
+function Device:screen_pass(width: integer, height: integer, body: function(Pass), clear: Color?,
+                            clear_depth: boolean?, clear_stencil: integer?)
+  if width < 1 or height < 1 or width > MAX_INT or height > MAX_INT then
+    fail("gpu.range", "screen_pass: invalid size")
+  end
+  self:run(nil, width, height, false, true, body, clear, clear_depth == true, clear_stencil)
+end
+
+local function Pass:check(op: string)
+  if not self.open then fail("gpu.closed", op .. ": the pass is over") end
+  if coroutine.running() ~= self.coro then fail("gpu.wrong_task", op .. ": the pass belongs to another Task") end
+  const dev = self.dev
+  if dev.owner:gl_epoch() ~= self.epoch then fail("gpu.lost", op .. ": the GL context was lost during the pass") end
+  if dev.closed then fail("gpu.closed", op .. ": the device was closed") end
+end
+
+local function Pass:current(op: string): Pipeline
+  self:check(op)
+  const p? = self.pipeline
+  if p == nil then raise new_error("gpu.unbound", op .. " before set_pipeline") end
+  return p
+end
+
+local function Pass:own(buffer: Buffer, kind: integer, op: string)
+  if buffer.dev ~= self.dev then fail("gpu.device", op .. ": the buffer belongs to another device") end
+  if buffer.closed then fail("gpu.closed", op .. ": buffer used after close") end
+  if buffer.kind ~= kind then fail("gpu.kind", op .. ": wrong kind of buffer") end
+end
+
+--- Chooses the pipeline of the following draws. Everything bound before is unbound: set the
+-- vertices, instances, indices, uniforms and textures this pipeline reads again.
+function Pass:set_pipeline(pipeline: Pipeline)
+  self:check("set_pipeline")
+  if pipeline.dev ~= self.dev then fail("gpu.device", "set_pipeline: the pipeline belongs to another device") end
+  if pipeline.closed then fail("gpu.closed", "set_pipeline: pipeline used after close") end
+  self.pipeline = pipeline
+  self.vertices = nil
+  self.instances = nil
+  self.indices = nil
+  for i = MAX_SLOTS, 1, -1 do
+    self.uniforms[i] = nil
+    self.textures[i] = nil
+    self.samplers[i] = nil
+  end
+  be_set_pipeline(self.dev.be, pipeline, self.opaque, self.stencil_ref)
+end
+
+--- Binds the per-vertex buffer, its data starting `offset` bytes in (default 0, a multiple of 4).
+function Pass:set_vertices(buffer: Buffer, offset: integer?)
+  const p = self:current("set_vertices")
+  self:own(buffer, BUFFER_VERTEX, "set_vertices")
+  const layout? = p.vertices
+  if layout == nil or #layout.attributes == 0 then fail("gpu.unbound", "set_vertices: the pipeline has no vertex attributes") end
+  const off = offset or 0
+  if off < 0 or off > buffer.byte_size or off % 4 ~= 0 then fail("gpu.range", "set_vertices: invalid offset") end
+  be_set_vertices(self.dev.be, buffer.res.handle, layout, 0, off, 0)
+  self.vertices = buffer
+  self.vertex_offset = off
+end
+
+--- Binds the per-instance buffer, its data starting `offset` bytes in.
+function Pass:set_instances(buffer: Buffer, offset: integer?)
+  const p = self:current("set_instances")
+  self:own(buffer, BUFFER_VERTEX, "set_instances")
+  const layout? = p.instances
+  if layout == nil then fail("gpu.unbound", "set_instances: the pipeline has no instance attributes") end
+  const off = offset or 0
+  if off < 0 or off > buffer.byte_size or off % 4 ~= 0 then fail("gpu.range", "set_instances: invalid offset") end
+  be_set_vertices(self.dev.be, buffer.res.handle, layout, attribute_count(p.vertices), off, 1)
+  self.instances = buffer
+  self.instance_offset = off
+end
+
+--- Binds an index buffer for `draw_indexed`.
+function Pass:set_indices(buffer: Buffer)
+  self:current("set_indices")
+  self:own(buffer, BUFFER_INDEX, "set_indices")
+  be_set_indices(self.dev.be, buffer.res.handle)
+  self.indices = buffer
+end
+
+--- Binds uniform block `slot` (0-based) to `buffer`: the whole buffer, or `size` bytes (default:
+-- the block's size) from `offset` (a multiple of `Limits.uniform_alignment`).
+function Pass:set_uniforms(slot: integer, buffer: Buffer, offset: integer?, size: integer?)
+  const p = self:current("set_uniforms")
+  self:own(buffer, BUFFER_UNIFORM, "set_uniforms")
+  if slot < 0 or slot >= #p.blocks then fail("gpu.range", "set_uniforms: the pipeline has no block slot " .. slot) end
+  const need = round16(p.blocks[slot + 1].byte_size)
+  if offset == nil and size == nil then
+    if buffer.byte_size < need then fail("gpu.range", "set_uniforms: the buffer is smaller than the block") end
+    be_set_uniforms(self.dev.be, slot, buffer.res.handle, 0, buffer.byte_size, true)
+  else
+    const off = offset or 0
+    const align = self.dev.caps.uniform_alignment
+    if off < 0 or off > buffer.byte_size or off % align ~= 0 then
+      fail("gpu.range", "set_uniforms: offsets are multiples of " .. align .. " inside the buffer")
+    end
+    const n = size or need
+    if n < need or n > buffer.byte_size - off then
+      fail("gpu.range", "set_uniforms: the range must hold the block and lie inside the buffer")
+    end
+    be_set_uniforms(self.dev.be, slot, buffer.res.handle, off, n, false)
+  end
+  self.uniforms[slot + 1] = buffer
+  if slot + 1 > self.slots then self.slots = slot + 1 end
+end
+
+--- Binds `texture`, read through `sampler`, to sampler slot `slot` (0-based).
+function Pass:set_texture(slot: integer, texture: Texture, sampler: Sampler)
+  const p = self:current("set_texture")
+  if slot < 0 or slot >= #p.samplers then fail("gpu.range", "set_texture: the pipeline has no sampler slot " .. slot) end
+  if texture.dev ~= self.dev or sampler.dev ~= self.dev then
+    fail("gpu.device", "set_texture: the texture or sampler belongs to another device")
+  end
+  if texture.closed then fail("gpu.closed", "set_texture: texture used after close") end
+  if sampler.closed then fail("gpu.closed", "set_texture: sampler used after close") end
+  const t? = self.target
+  if t ~= nil and t.color == texture then fail("gpu.feedback", "set_texture: the texture is this pass's own target") end
+  be_set_texture(self.dev.be, slot, texture.handle, sampler.res.handle)
+  self.textures[slot + 1] = texture
+  self.samplers[slot + 1] = sampler
+  if slot + 1 > self.units then self.units = slot + 1 end
+end
+
+--- Draws into a sub-rectangle (pixels, origin bottom-left). The pass starts with the whole
+-- target.
+function Pass:set_viewport(x: integer, y: integer, width: integer, height: integer)
+  self:check("set_viewport")
+  if width < 0 or height < 0 or width > MAX_INT or height > MAX_INT or x < -MAX_INT or y < -MAX_INT
+     or x > MAX_INT or y > MAX_INT then
+    fail("gpu.range", "set_viewport: invalid rectangle")
+  end
+  be_set_viewport(self.dev.be, x, y, width, height)
+end
+
+--- Draws only inside a rectangle (pixels, origin bottom-left); a zero width or height turns
+-- the scissor off again.
+function Pass:set_scissor(x: integer, y: integer, width: integer, height: integer)
+  self:check("set_scissor")
+  if width < 0 or height < 0 or width > MAX_INT or height > MAX_INT or x < -MAX_INT or y < -MAX_INT
+     or x > MAX_INT or y > MAX_INT then
+    fail("gpu.range", "set_scissor: invalid rectangle")
+  end
+  be_set_scissor(self.dev.be, x, y, width, height)
+end
+
+--- The stencil reference value (0 .. 255) of the following draws.
+function Pass:set_stencil_reference(value: integer)
+  self:check("set_stencil_reference")
+  if value < 0 or value > 0xFF then fail("gpu.range", "set_stencil_reference: 0 .. 255") end
+  self.stencil_ref = value
+  const p? = self.pipeline
+  if p ~= nil then
+    const s? = p.stencil
+    if s ~= nil then be_set_stencil_reference(self.dev.be, s, value) end
+  end
+end
+
+-- Vertices of `layout` a buffer holds from `offset`.
+local function capacity(byte_size: integer, offset: integer, layout: VertexLayout): integer
+  const remaining = byte_size - offset
+  if remaining < layout.extent then return 0 end
+  return (remaining - layout.extent) // layout.stride + 1
+end
+
+-- Everything the pipeline reads is bound and still alive; returns the vertex capacity
+-- (-1: the pipeline reads no per-vertex buffer).
+local function Pass:ready(p: Pipeline, op: string, first: integer, count: integer, instances: integer,
+                          indexed: boolean): integer
+  if p.closed then fail("gpu.closed", op .. ": the pipeline was closed") end
+  const t? = self.target
+  if t ~= nil and (t.closed or t.color.closed) then fail("gpu.closed", op .. ": the target was closed") end
+  for i = 1, #p.blocks do
+    const b? = self.uniforms[i]
+    if b == nil then fail("gpu.unbound", op .. ": uniform block slot " .. (i - 1) .. " is not set") end
+    if b.closed then fail("gpu.closed", op .. ": a uniform buffer was closed") end
+  end
+  for i = 1, #p.samplers do
+    const tex? = self.textures[i]
+    const smp? = self.samplers[i]
+    if tex == nil or smp == nil then fail("gpu.unbound", op .. ": sampler slot " .. (i - 1) .. " is not set") end
+    if tex.closed or smp.closed then fail("gpu.closed", op .. ": a texture or sampler was closed") end
+  end
+  local cap = -1
+  const vl? = p.vertices
+  if vl ~= nil and #vl.attributes > 0 then
+    const v? = self.vertices
+    if v == nil then raise new_error("gpu.unbound", op .. ": no vertices set") end
+    if v.closed then fail("gpu.closed", op .. ": the vertex buffer was closed") end
+    cap = capacity(v.byte_size, self.vertex_offset, vl)
+    if not indexed and count > cap - first then fail("gpu.range", op .. ": vertices outside the buffer") end
+  end
+  const il? = p.instances
+  if il ~= nil then
+    const ib? = self.instances
+    if ib == nil then raise new_error("gpu.unbound", op .. ": no instances set") end
+    if ib.closed then fail("gpu.closed", op .. ": the instance buffer was closed") end
+    if instances > capacity(ib.byte_size, self.instance_offset, il) then
+      fail("gpu.range", op .. ": instances outside the buffer")
+    end
+  end
+  return cap
+end
+
+local function check_counts(op: string, first: integer, count: integer, n: integer)
+  if first < 0 or count < 0 or n < 0 then fail("gpu.range", op .. ": negative argument") end
+  if first > MAX_INT or count > MAX_INT - first or n > MAX_INT then
+    fail("gpu.range", op .. ": counts must stay below 2^31")
+  end
+end
+
+--- Draws `count` vertices from `first`, `instances` times (default 1). A count or instance
+-- count of 0 draws nothing.
+function Pass:draw(first: integer, count: integer, instances: integer?)
+  const p = self:current("draw")
+  const n = instances or 1
+  check_counts("draw", first, count, n)
+  if count == 0 or n == 0 then return end
+  self:ready(p, "draw", first, count, n, false)
+  be_draw(self.dev.be, p.topology, first, count, n)
+end
+
+--- Draws `count` indices from index `first`, `instances` times (default 1). A count or
+-- instance count of 0 draws nothing.
+function Pass:draw_indexed(first: integer, count: integer, instances: integer?)
+  const p = self:current("draw_indexed")
+  const n = instances or 1
+  check_counts("draw_indexed", first, count, n)
+  if count == 0 or n == 0 then return end
+  const cap = self:ready(p, "draw_indexed", first, count, n, true)
+  const ib? = self.indices
+  if ib == nil then raise new_error("gpu.unbound", "draw_indexed: no indices set") end
+  if ib.closed then fail("gpu.closed", "draw_indexed: the index buffer was closed") end
+  const have = ib.byte_size // 4
+  if first > have or count > have - first then fail("gpu.range", "draw_indexed: indices outside the buffer") end
+  if cap >= 0 and ib.max_index >= cap then
+    fail("gpu.range", strings.format("draw_indexed: the index buffer holds index %d, the vertex buffer %d vertices",
+                                     ib.max_index, cap))
+  end
+  be_draw_indexed(self.dev.be, p.topology, first, count, n)
+end

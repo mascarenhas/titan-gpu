@@ -1,0 +1,140 @@
+--- Test-only surfaceless EGL host for the gpu conformance suite (see host.h): a desktop OpenGL
+-- 3.3 core or OpenGL ES 3.0 context with no window system, a counting loader, failure
+-- injection and baseline checks. `GPU_TEST_API=es` selects OpenGL ES; anything else, core.
+foreign import "egl_host/host.h"
+local os = import "os"
+
+--- Inject a context loss (`inject_after` action).
+const LOSE: integer = 1
+--- Inject a GL error (`inject_after` action).
+const ERROR: integer = 2
+
+--- GL_INVALID_ENUM, the error `make_error` raises.
+const INVALID_ENUM: integer = 0x0500
+--- GL_FRAMEBUFFER_UNSUPPORTED, a status for `inject_status`.
+const FRAMEBUFFER_UNSUPPORTED: integer = 0x8CDD
+--- GL_OUT_OF_MEMORY, an error for `inject_after`.
+const OUT_OF_MEMORY: integer = 0x0505
+
+--- Whether the suite runs on OpenGL ES (GPU_TEST_API=es).
+function es(): boolean
+  return os.getenv("GPU_TEST_API") == "es"
+end
+
+--- Makes a new context current (the previous one is destroyed), `width` x `height`.
+function open(width: integer, height: integer)
+  local api = 0
+  if es() then api = 1 end
+  const err = ffi.host_open(api, width, height)
+  if err ~= nil then raise "egl_host: " .. (err as string) end
+end
+
+--- Destroys the context.
+function close()
+  ffi.host_close()
+end
+
+--- GL_VERSION | GL_RENDERER.
+function describe(): string
+  return ffi.host_describe() as string
+end
+
+--- The counting loader for `gpu.open_gl`.
+function loader(): foreign function (const *char): *void
+  return ffi.host_proc
+end
+
+--- Counted GL calls so far.
+function calls(): integer
+  const n: integer = ffi.host_calls()
+  return n
+end
+
+--- Counted calls of one entry point ("glDeleteBuffers").
+function count(name: string): integer
+  const n: integer = ffi.host_count(name)
+  return n
+end
+
+--- Counted calls of the entry points whose names start with `prefix`.
+function count_prefix(prefix: string): integer
+  const n: integer = ffi.host_count_prefix(prefix)
+  return n
+end
+
+--- Object names made so far (glGen*, glCreateProgram, glCreateShader).
+function made(): integer
+  return count_prefix("glGen") + count("glCreateProgram") + count("glCreateShader")
+end
+
+--- Objects deleted so far (glDelete*).
+function deleted(): integer
+  return count_prefix("glDelete")
+end
+
+--- The next call of glGen<...>/glCreate<...> `name` makes no object.
+function inject_zero(name: string)
+  ffi.host_inject_zero(name)
+end
+
+--- The next glCheckFramebufferStatus reports `status`.
+function inject_status(status: integer)
+  ffi.host_inject_status(status)
+end
+
+--- After the `nth` call of `name` from now: `LOSE` marks the context lost, `ERROR` makes the
+-- next glGetError report `code`.
+function inject_after(name: string, nth: integer, action: integer, code: integer)
+  ffi.host_inject_after(name, nth, action, code)
+end
+
+--- The next call of `name` (glBufferSubData) does nothing and makes glGetError report `code`.
+function inject_fail(name: string, code: integer)
+  ffi.host_inject_fail(name, code)
+end
+
+--- Cancels pending injections.
+function clear_injections()
+  ffi.host_clear_injections()
+end
+
+--- Whether an injected loss happened.
+function lost(): boolean
+  return ffi.host_lost() ~= 0
+end
+
+--- The host raises GL_INVALID_ENUM itself.
+function make_error()
+  ffi.host_make_error()
+end
+
+--- The host reads (and clears) the GL error flag.
+function take_error(): integer
+  const e: integer = ffi.host_take_error()
+  return e
+end
+
+--- Dirties every item of baseline B, and more.
+function dirty()
+  ffi.host_dirty()
+end
+
+--- Binds the host's own complete framebuffer (or the default one); returns its name.
+function bind_framebuffer(own: boolean): integer
+  local flag = 0
+  if own then flag = 1 end
+  const name: integer = ffi.host_bind_framebuffer(flag)
+  return name
+end
+
+--- "" when the state is baseline B for `units` texture units and `slots` uniform slots used,
+-- with `framebuffer` bound; else the deviations.
+function check_baseline(units: integer, slots: integer, framebuffer: integer): string
+  return ffi.host_check_baseline(units, slots, framebuffer) as string
+end
+
+--- The pixel at (x, y from the bottom) of the framebuffer bound for reading, 0xRRGGBBAA.
+function pixel(x: integer, y: integer): integer
+  const p: integer = ffi.host_pixel(x, y)
+  return p
+end

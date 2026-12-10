@@ -1,0 +1,424 @@
+-- gpu ownership (design §3, B1, B2, B3): owners, tickets, epochs, Tasks, cleanup, error
+-- channels and the baseline a pass leaves.
+local async = import "async"
+local egl = import "egl_host"
+local gpu = import "gpu"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+-- An owner whose context the host can lose behind its back (egl.inject_after ... LOSE).
+local record LossOwner
+  local const inner: gpu.HostContext
+end
+
+function LossOwner:gl_epoch(): integer
+  if egl.lost() then return 0 end
+  return self.inner:gl_epoch()
+end
+
+function LossOwner:gl_acquire(who: string): (integer, integer)
+  if egl.lost() then raise gpu.Error { operation = "gpu.lost", message = who .. ": lost" } end
+  return self.inner:gl_acquire(who)
+end
+
+function LossOwner:gl_release(ticket: integer)
+  self.inner:gl_release(ticket)
+end
+
+function LossOwner:gl_owns_errors(): boolean
+  return self.inner:gl_owns_errors()
+end
+
+-- The ContextOwner ABI of HostContext (binding addendum).
+function test_host_context_abi(_: test.Context)
+  const a = gpu.host_context()
+  const b = gpu.host_context(true)
+  test.assert(a:gl_epoch() >= 1 and b:gl_epoch() > a:gl_epoch(), "positive, increasing epochs")
+  test.assert(not a:gl_owns_errors() and b:gl_owns_errors(), "owns_errors defaults to false")
+  const e1, t1 = a:gl_acquire("first")
+  test.assert(e1 == a:gl_epoch() and t1 >= 1, "acquire returns the epoch and a positive ticket")
+  s.expect("gpu.busy", function () a:gl_acquire("second") end, "second acquire")
+  a:gl_release(t1 + 1)
+  a:gl_release(0)
+  a:gl_release(-5)
+  s.expect("gpu.busy", function () a:gl_acquire("third") end, "an unmatched release does not unlock")
+  a:gl_release(t1)
+  const _, t2 = a:gl_acquire("fourth")
+  test.assert(t2 > t1, "tickets increase")
+  a:gl_release(t1)
+  s.expect("gpu.busy", function () a:gl_acquire("fifth") end, "a stale ticket cannot unlock a newer holder")
+  a:gl_release(t2)
+  a:gl_release(t2)
+  const _, t3 = a:gl_acquire("sixth")
+  a:gl_release(t3)
+  a:retire()
+  a:retire()
+  test.assert(a:gl_epoch() == 0, "a retired owner has epoch 0")
+  s.expect("gpu.lost", function () a:gl_acquire("after retire") end, "acquire after retire")
+  a:gl_release(t3)
+  const owner: gpu.ContextOwner = b
+  test.assert(owner:gl_epoch() == b:gl_epoch(), "HostContext is a ContextOwner")
+end
+
+-- B1: a Pass works only on the Task that opened it; other Tasks get busy while it is open.
+function test_pass_belongs_to_its_task(_: test.Context)
+  local owner, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 4, 4)
+  local thief = "<none>"
+  local factory = "<none>"
+  local other_device = "<none>"
+  const other = gpu.open_gl(egl.loader(), owner)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, red)
+    const task = async.run(function (): integer
+      thief = s.error_of(function () p:draw(0, 3) end)
+      factory = s.error_of(function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end)
+      other_device = s.error_of(function () other:create_buffer(gpu.BUFFER_VERTEX, 16) end)
+      return 0
+    end)
+    -- Awaiting inside a pass keeps the context held.
+    async.join(task)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  test.assert(thief == "gpu.wrong_task", "another Task drawing: " .. thief)
+  test.assert(factory == "gpu.busy", "another Task's factory during a pass: " .. factory)
+  test.assert(other_device == "gpu.busy", "another device during a pass: " .. other_device)
+  s.expect_pixel(dev:read_pixels(target), 4, 1, 1, 255, 0, 0, 255, "the owning Task drew")
+end
+
+-- B1: the owner retires while a pass body is suspended; the resumed body cannot reach GL.
+function test_retire_during_suspended_pass(_: test.Context)
+  local owner, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 4, 4)
+  local calls_after_retire = -1
+  local resumed = "<none>"
+  const retirer = async.run(function (): integer
+    owner:retire()
+    calls_after_retire = egl.calls()
+    return 0
+  end)
+  const outcome = s.error_of(function ()
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      p:set_uniforms(0, red)
+      async.join(retirer)
+      resumed = s.error_of(function () p:draw(0, 3) end)
+    end)
+  end)
+  test.assert(resumed == "gpu.lost", "a resumed pass after retire: " .. resumed)
+  test.assert(outcome == "gpu.lost", "the pass reports the loss: " .. outcome)
+  test.assert(egl.calls() == calls_after_retire, "GL calls after the retire: " .. (egl.calls() - calls_after_retire))
+  test.assert(not dev:is_live(), "the device is dead")
+  -- Everything is CPU-only now.
+  const before = egl.calls()
+  red:close()
+  pipeline:close()
+  target:close()
+  dev:close()
+  s.expect("gpu.closed", function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end, "closed device")
+  test.assert(egl.calls() == before, "closes of a dead device make no GL call")
+end
+
+-- B1: retire inside the body itself; and a body error survives the cleanup.
+function test_retire_inside_pass_and_body_errors(_: test.Context)
+  local owner, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 4, 4)
+  -- Nine failing passes, then a correct one.
+  for i = 1, 9 do
+    local got = "<none>"
+    do
+      dev:pass(target, function (p)
+        p:set_pipeline(pipeline)
+        raise "body failure " .. i
+      end)
+    catch
+      if error is string then got = error as string end
+    end
+    test.assert(got == "body failure " .. i, "the body's error propagates unchanged: " .. got)
+  end
+  s.fill(dev, target, pipeline, red)
+  s.expect_pixel(dev:read_pixels(target), 4, 1, 1, 255, 0, 0, 255, "a pass after nine failures")
+  local after = -1
+  const outcome = s.error_of(function ()
+    dev:pass(target, function (p)
+      owner:retire()
+      after = egl.calls()
+      p:draw(0, 3)
+    end)
+  end)
+  test.assert(outcome == "gpu.lost", "retire inside a body: " .. outcome)
+  test.assert(egl.calls() == after, "no GL call after a retire inside a body")
+  s.expect("gpu.lost", function () dev:read_pixels(target) end, "readback after retire")
+end
+
+-- B1: a context destroyed and replaced (App close -> reopen): stale closes reach nothing.
+function test_stale_objects_after_reopen(_: test.Context)
+  local _, old = s.fresh()
+  const stale_buffer = old:create_buffer(gpu.BUFFER_VERTEX, 64)
+  const stale_texture = old:create_texture(4, 4)
+  const stale_target = old:create_target(stale_texture)
+  const stale_pipeline = s.paint_pipeline(old)
+  local _, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const target = s.plain_target(dev, 8, 8)
+  s.fill(dev, target, pipeline, s.paint(dev, 0.25, 0.5, 0.75, 1.0))
+  const picture = dev:read_pixels(target)
+  const before = egl.calls()
+  stale_buffer:close()
+  stale_target:close()
+  stale_texture:close()
+  stale_pipeline:close()
+  s.expect("gpu.lost", function () old:create_texture(2, 2) end, "stale device")
+  old:close()
+  test.assert(egl.calls() == before, "stale closes made GL calls")
+  s.expect("gpu.closed", function () old:create_texture(2, 2) end, "closed stale device")
+  test.assert(dev:read_pixels(target) == picture, "the new context's picture is unchanged")
+end
+
+-- B2: factories are all-or-nothing; balance of made and deleted GL objects.
+function test_factory_rollback(_: test.Context)
+  local _, dev = s.fresh(true)
+  const color = dev:create_texture(4, 4)
+  const objects = dev:live_objects()
+  local made, deleted = egl.made(), egl.deleted()
+  const balanced = function (what: string)
+    test.assert(egl.made() - made == egl.deleted() - deleted,
+      what .. ": made " .. (egl.made() - made) .. " objects, deleted " .. (egl.deleted() - deleted))
+    test.assert(dev:live_objects() == objects, what .. ": live objects changed")
+    made, deleted = egl.made(), egl.deleted()
+  end
+  -- A denied depth buffer after the framebuffer was made.
+  egl.inject_zero("glGenRenderbuffers")
+  s.expect("gpu.gl_error", function () dev:create_target(color, true, true) end, "renderbuffer denied")
+  balanced("denied renderbuffer")
+  -- An incomplete framebuffer.
+  egl.inject_status(egl.FRAMEBUFFER_UNSUPPORTED)
+  s.expect("gpu.framebuffer", function () dev:create_target(color, true, true) end, "incomplete")
+  balanced("incomplete framebuffer")
+  -- Neither failure locked the texture's opacity: both kinds of target are still possible.
+  const plain = dev:create_target(color)
+  test.assert(not plain.opaque, "opacity stayed unassigned")
+  plain:close()
+  made, deleted = egl.made(), egl.deleted()
+  -- A GL error reported after the upload (owned channel).
+  egl.inject_after("glTexImage2D", 1, egl.ERROR, egl.OUT_OF_MEMORY)
+  s.expect("gpu.gl_error", function () dev:create_texture(16, 16) end, "texture upload error")
+  balanced("texture upload error")
+  egl.inject_zero("glGenTextures")
+  s.expect("gpu.gl_error", function () dev:create_texture(16, 16) end, "texture denied")
+  balanced("texture denied")
+  egl.inject_zero("glGenSamplers")
+  s.expect("gpu.gl_error", function () dev:create_sampler() end, "sampler denied")
+  balanced("sampler denied")
+  egl.inject_zero("glGenBuffers")
+  s.expect("gpu.gl_error", function () dev:create_buffer(gpu.BUFFER_INDEX, 64) end, "buffer denied")
+  balanced("buffer denied")
+  -- Shaders and pipelines.
+  egl.inject_zero("glCreateShader")
+  s.expect("gpu.gl_error", function () dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS) end, "shader denied")
+  balanced("shader denied")
+  s.expect("gpu.shader", function () dev:create_shader(s.FULLSCREEN_VS, "this is not GLSL") end, "compile error")
+  balanced("compile error")
+  const shader = dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS)
+  made, deleted = egl.made(), egl.deleted()
+  egl.inject_zero("glCreateProgram")
+  s.expect("gpu.gl_error", function () dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT } } end,
+           "program denied")
+  test.assert(dev:live_objects() == objects + 1, "pipeline rollback")
+  egl.inject_zero("glGenVertexArrays")
+  s.expect("gpu.gl_error", function () dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT } } end,
+           "vertex array denied after the program linked")
+  s.expect("gpu.shader", function () dev:create_pipeline { shader = shader } end, "undeclared block")
+  test.assert(egl.made() - made == egl.deleted() - deleted, "pipeline failures balanced")
+  test.assert(dev:live_objects() == objects + 1, "pipeline failures leave no object")
+  shader:close()
+  -- Loss in the middle of a factory: rollback makes no GL call.
+  egl.clear_injections()
+  test.assert(dev:take_error() == 0, "no GL error left behind")
+end
+
+function test_loss_inside_a_factory(_: test.Context)
+  s.retire_current()
+  egl.open(s.SIZE, s.SIZE)
+  const host = gpu.host_context()
+  const owner = LossOwner { inner = host }
+  const dev = gpu.open_gl(egl.loader(), owner)
+  const before_deletes = egl.deleted()
+  egl.inject_after("glTexImage2D", 1, egl.LOSE, 0)
+  s.expect("gpu.lost", function () dev:create_texture(8, 8) end, "loss during create_texture")
+  test.assert(egl.lost(), "the injected loss happened")
+  test.assert(egl.deleted() == before_deletes, "no delete after the loss")
+  test.assert(not dev:is_live(), "the device is dead")
+  test.assert(host:gl_acquire("check") >= 1, "the ticket was released")
+  host:retire()
+end
+
+-- B2, GDR-06: a host's error flag is never read by gpu.
+function test_foreign_error_preserved(_: test.Context)
+  local _, dev = s.fresh(false)
+  egl.make_error()
+  const reads = egl.count("glGetError")
+  const pipeline = s.paint_pipeline(dev)
+  const target = s.plain_target(dev, 4, 4, true)
+  const sampler = dev:create_sampler()
+  const tex = dev:create_texture(2, 2, s.texels(4, 1, 2, 3, 4))
+  tex:write(0, 0, 1, 1, s.texels(1, 5, 6, 7, 8))
+  s.fill(dev, target, pipeline, s.paint(dev, 1.0, 1.0, 1.0, 1.0))
+  dev:read_pixels(target)
+  s.expect("gpu.shader", function () dev:create_shader(s.FULLSCREEN_VS, "not GLSL") end, "compile error")
+  egl.inject_zero("glGenTextures")
+  s.expect("gpu.gl_error", function () dev:create_texture(2, 2) end, "a null object is detected without glGetError")
+  sampler:close()
+  dev:close()
+  s.expect("gpu.errors_foreign", function () dev:take_error() end, "take_error on a foreign channel")
+  test.assert(egl.count("glGetError") == reads, "gpu called glGetError on a host's context")
+  test.assert(egl.take_error() == egl.INVALID_ENUM, "the host's error is still pending")
+end
+
+-- B2: an owned channel drains errors left by others before a checked factory.
+function test_owned_error_channel(_: test.Context)
+  local _, dev = s.fresh(true)
+  egl.make_error()
+  const buf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  test.assert(dev:take_error() == 0, "the earlier error was drained, not attributed")
+  egl.make_error()
+  test.assert(dev:take_error() == egl.INVALID_ENUM, "take_error reads the flag")
+  egl.inject_after("glBufferSubData", 1, egl.ERROR, egl.OUT_OF_MEMORY)
+  s.expect("gpu.gl_error", function () buf:write(0, "abcd") end, "a write error is reported")
+  buf:close()
+end
+
+-- B2: deletes that could not run wait, and always drain.
+function test_deferred_deletes_drain(_: test.Context)
+  local owner, dev = s.fresh()
+  const a = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const b = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const c = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const deletes = egl.count("glDeleteBuffers")
+  -- Someone else holds the context: the close waits.
+  const _, ticket = owner:gl_acquire("host")
+  a:close()
+  test.assert(egl.count("glDeleteBuffers") == deletes, "a close while the context is held waits")
+  owner:gl_release(ticket)
+  test.assert(dev:live_objects() == 2, "the closed buffer no longer counts")
+  -- The device's next section drains it.
+  dev:create_sampler():close()
+  test.assert(egl.count("glDeleteBuffers") == deletes + 1, "the next section deleted it")
+  -- An idle device drains at close.
+  const _, held = owner:gl_acquire("host")
+  b:close()
+  owner:gl_release(held)
+  dev:close()
+  test.assert(egl.count("glDeleteBuffers") == deletes + 3, "Device:close drained the queue and the rest")
+  test.assert(c:is_closed(), "objects of a closed device are closed")
+  -- A dead device forgets its queue.
+  local owner2, dev2 = s.fresh()
+  const d = dev2:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const _, held2 = owner2:gl_acquire("host")
+  d:close()
+  owner2:gl_release(held2)
+  owner2:retire()
+  const before = egl.calls()
+  dev2:close()
+  test.assert(egl.calls() == before, "a dead device's queue is dropped without GL")
+end
+
+-- B2: everything a workload makes is deleted by Device:close (handle balance).
+function test_device_close_balance(_: test.Context)
+  local _, dev = s.fresh()
+  const made, deleted = egl.made(), egl.deleted()
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = dev:create_target(dev:create_texture(8, 8), true, true)
+  dev:create_sampler(gpu.FILTER_NEAREST)
+  dev:create_buffer(gpu.BUFFER_INDEX, 64)
+  s.fill(dev, target, pipeline, red)
+  red:close()
+  test.assert(dev:live_objects() == 5, "live objects: " .. dev:live_objects())
+  dev:close()
+  test.assert(dev:live_objects() == 0, "nothing live after close")
+  test.assert(egl.made() - made == egl.deleted() - deleted,
+    "made " .. (egl.made() - made) .. ", deleted " .. (egl.deleted() - deleted))
+  s.expect("gpu.closed", function () s.fill(dev, target, pipeline, red) end, "closed device")
+  dev:close()
+end
+
+-- B3: each item of baseline B dirtied before the work and checked after it.
+function test_dirty_state_sentinels(_: test.Context)
+  local _, dev = s.fresh(true)
+  egl.dirty()
+  const tex = dev:create_texture(4, 4, s.texels(16, 10, 20, 30, 255))
+  egl.dirty()
+  tex:write(1, 1, 2, 2, s.texels(4, 200, 100, 50, 255))
+  egl.dirty()
+  const buf = dev:create_buffer(gpu.BUFFER_UNIFORM, 32)
+  egl.dirty()
+  buf:write(0, strings.pack("<ffff", 0.0, 0.0, 0.0, 0.0))
+  egl.dirty()
+  const shader = dev:create_shader(s.FULLSCREEN_VS, [[
+uniform sampler2D image;
+uniform sampler2D other;
+layout(std140) uniform Paint { vec4 color; };
+in vec2 v_uv;
+out vec4 o;
+void main() { o = mix(texture(image, v_uv), texture(other, v_uv), 0.5) + color; }
+]])
+  egl.dirty()
+  const pipeline = dev:create_pipeline { shader = shader, samplers = { "image", "other" },
+                                         uniform_blocks = { s.PAINT } }
+  egl.dirty()
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST)
+  egl.dirty()
+  const target = dev:create_target(dev:create_texture(4, 4), true)
+  egl.dirty()
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, buf)
+    p:set_texture(0, tex, sampler)
+    p:set_texture(1, tex, sampler)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 0.0), true, 0)
+  const report = egl.check_baseline(2, 1, 0)
+  test.assert(report == "", "after a pass: " .. report)
+  egl.dirty()
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 4, 0, 0, 10, 20, 30, 255, "uploaded under dirty unpack state")
+  s.expect_pixel(px, 4, 1, 1, 200, 100, 50, 255, "written under dirty unpack state")
+  s.expect_pixel(px, 4, 3, 3, 10, 20, 30, 255, "drawn under dirty state")
+  -- A pass whose body raises restores the baseline too.
+  egl.dirty()
+  s.expect("gpu.unbound", function ()
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      p:set_texture(0, tex, sampler)
+      p:draw(0, 3)
+    end)
+  end, "failing body")
+  test.assert(egl.check_baseline(1, 0, 0) == "", "after a failing pass: " .. egl.check_baseline(1, 0, 0))
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end
+
+-- B3: dialect-safe depth: a desktop context loads ClearDepth/DepthRange, an ES one the f forms.
+function test_depth_entry_points(_: test.Context)
+  local _, dev = s.fresh(true)
+  const target = s.plain_target(dev, 2, 2, true)
+  const desktop_before = egl.count("glClearDepth") + egl.count("glDepthRange")
+  const es_before = egl.count("glClearDepthf") + egl.count("glDepthRangef")
+  dev:pass(target, function (_) end, gpu.rgba(0.0, 0.0, 0.0, 1.0), true)
+  const desktop = egl.count("glClearDepth") + egl.count("glDepthRange") - desktop_before
+  const es = egl.count("glClearDepthf") + egl.count("glDepthRangef") - es_before
+  if dev.es then
+    test.assert(es == 2 and desktop == 0, "ES uses glClearDepthf/glDepthRangef")
+  else
+    test.assert(desktop == 2 and es == 0, "desktop uses glClearDepth/glDepthRange")
+  end
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end

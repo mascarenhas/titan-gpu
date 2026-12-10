@@ -1,0 +1,129 @@
+-- gpu shaders and pipelines (design §5.6, §5.7): the dialect header, whole logs, and the
+-- reflection checks that tie a program to its declaration.
+local egl = import "egl_host"
+local gpu = import "gpu"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+-- Asserts `action` raises `op`, leaves no object behind, and deletes what it made.
+local function refused(dev: gpu.Device, op: string, action: function(), what: string)
+  const objects = dev:live_objects()
+  const made, deleted = egl.made(), egl.deleted()
+  s.expect(op, action, what)
+  test.assert(dev:live_objects() == objects, what .. ": live objects changed")
+  test.assert(egl.made() - made == egl.deleted() - deleted, what .. ": made " .. (egl.made() - made)
+    .. " GL objects, deleted " .. (egl.deleted() - deleted))
+end
+
+function test_compile_and_link_logs(_: test.Context)
+  local _, dev = s.fresh(true)
+  -- Hundreds of errors: the log is raised whole, however long.
+  const w = strings.writer()
+  for i = 1, 300 do w:write("float f" .. i .. "() { return undefined_symbol_" .. i .. "; }\n") end
+  w:write("out vec4 o;\nvoid main() { o = vec4(1.0); }\n")
+  const source = w:drain()
+  const msg = s.message_of(function () dev:create_shader(s.FULLSCREEN_VS, source) end)
+  test.assert(strings.find(msg, "fragment stage did not compile", 1, true) ~= nil, "names the stage")
+  test.assert(#msg > 4096, "a log longer than 4096 bytes is not truncated (" .. #msg .. " bytes)")
+  test.assert(strings.find(msg, "undefined_symbol_300", 1, true) ~= nil, "the last error is in the log")
+  refused(dev, "gpu.shader", function () dev:create_shader(s.FULLSCREEN_VS, source) end, "compile errors")
+  refused(dev, "gpu.shader", function () dev:create_shader("void main() { gl_Position = vec4(0.0) }", s.PAINT_FS) end,
+          "vertex compile error")
+  refused(dev, "gpu.shader", function () dev:create_shader("#version 330 core\n" .. s.FULLSCREEN_VS, s.PAINT_FS) end,
+          "a #version line")
+  -- Interface mismatch between the stages: the program does not link.
+  const mismatch = dev:create_shader([[
+out vec3 v_value;
+void main() { v_value = vec3(1.0); gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }
+]], [[
+in vec4 v_value;
+out vec4 o;
+void main() { o = v_value; }
+]])
+  const link = s.message_of(function () dev:create_pipeline { shader = mismatch } end)
+  test.assert(strings.find(link, "did not link", 1, true) ~= nil, "a link failure: " .. link)
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = mismatch } end, "link error")
+  mismatch:close()
+  -- The same source compiles on both dialects with the header the device adds.
+  const ok = dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS)
+  ok:close()
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end
+
+local const ATTR_VS: string = [[
+in vec2 pos;
+in vec2 shift;
+void main() { gl_Position = vec4(pos + shift, 0.0, 1.0); }
+]]
+
+function test_reflection_checks(_: test.Context)
+  local _, dev = s.fresh(true)
+  const attrs = dev:create_shader(ATTR_VS, [[
+out vec4 o;
+void main() { o = vec4(1.0); }
+]])
+  const pos = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2) })
+  const shift = gpu.vertex_layout({ gpu.attr("shift", gpu.ATTR_FLOAT2) })
+  const extra = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2), gpu.attr("unused", gpu.ATTR_FLOAT4) })
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = attrs, vertices = pos } end,
+          "an attribute no layout provides")
+  refused(dev, "gpu.range", function () dev:create_pipeline { shader = attrs, vertices = pos, instances = pos } end,
+          "the same attribute in two layouts")
+  -- Layout attributes the shader does not read are allowed.
+  const fine = dev:create_pipeline { shader = attrs, vertices = extra, instances = shift }
+  fine:close()
+  const paint = dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS)
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = paint } end, "an undeclared uniform block")
+  refused(dev, "gpu.shader", function ()
+    dev:create_pipeline { shader = paint, uniform_blocks = { s.PAINT, gpu.UniformBlock { name = "Gone", byte_size = 16 } } }
+  end, "a declared block the shaders do not read")
+  refused(dev, "gpu.shader", function ()
+    dev:create_pipeline { shader = paint, uniform_blocks = { gpu.UniformBlock { name = "Paint", byte_size = 48 } } }
+  end, "a block size that differs")
+  refused(dev, "gpu.shader", function ()
+    dev:create_pipeline { shader = paint, uniform_blocks = { s.PAINT }, samplers = { "image" } }
+  end, "a declared sampler the shaders do not read")
+  const loose = dev:create_shader(s.FULLSCREEN_VS, [[
+uniform vec4 tint;
+out vec4 o;
+void main() { o = tint; }
+]])
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = loose } end, "a uniform outside a block")
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = loose, samplers = { "tint" } } end,
+          "a non-sampler declared as a sampler")
+  const ints = dev:create_shader([[
+in ivec2 pos;
+void main() { gl_Position = vec4(vec2(pos), 0.0, 1.0); }
+]], [[
+out vec4 o;
+void main() { o = vec4(1.0); }
+]])
+  refused(dev, "gpu.shader", function () dev:create_pipeline { shader = ints, vertices = pos } end,
+          "an integer attribute")
+  -- Limits, before any GL call.
+  const nine: {gpu.UniformBlock} = {}
+  for i = 1, 9 do nine[i] = gpu.UniformBlock { name = "B" .. i, byte_size = 16 } end
+  refused(dev, "gpu.range", function () dev:create_pipeline { shader = paint, uniform_blocks = nine } end,
+          "nine uniform blocks")
+  refused(dev, "gpu.range", function ()
+    dev:create_pipeline { shader = paint, samplers = { "a", "b", "c", "d", "e", "f", "g", "h", "i" } }
+  end, "nine samplers")
+  refused(dev, "gpu.range", function ()
+    dev:create_pipeline { shader = paint, uniform_blocks = { gpu.UniformBlock { name = "Big", byte_size = 16385 } } }
+  end, "a block over 16384 bytes")
+  refused(dev, "gpu.range", function () dev:create_pipeline { shader = paint, samplers = { "x", "x" } } end,
+          "two samplers with one name")
+  s.expect("gpu.range", function () gpu.vertex_layout({ gpu.attr("a", gpu.ATTR_FLOAT4) }, 6) end, "unaligned stride")
+  s.expect("gpu.range", function () gpu.vertex_layout({ gpu.attr("a", gpu.ATTR_FLOAT4) }, 256) end, "stride over 255")
+  s.expect("gpu.range", function () gpu.vertex_layout({ gpu.attr("a", gpu.ATTR_FLOAT4), gpu.attr("a", gpu.ATTR_FLOAT) }) end,
+           "duplicate names")
+  s.expect("gpu.range", function () gpu.attr("a", 9) end, "unknown format")
+  s.expect("gpu.range", function () gpu.stencil(gpu.COMPARE_ALWAYS, 42) end, "unknown stencil operation")
+  s.expect("gpu.range", function () gpu.blend(gpu.FACTOR_ONE, 99, gpu.FACTOR_ONE, gpu.FACTOR_ONE) end, "unknown factor")
+  -- Explicit offsets and strides.
+  const custom = gpu.vertex_layout({ gpu.attr("a", gpu.ATTR_FLOAT2, 8), gpu.attr("b", gpu.ATTR_UBYTE4_NORM) }, 32)
+  test.assert(custom.stride == 32 and custom.attributes[1].offset == 8 and custom.attributes[2].offset == 16,
+    "explicit offset, then packed after it")
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end

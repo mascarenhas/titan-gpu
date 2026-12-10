@@ -1,0 +1,109 @@
+-- Contributor of `gpu`: render targets and readback.
+
+--- A color texture, and optionally a depth (24-bit) + stencil (8-bit) buffer, to draw into.
+-- Row 0 of the color texture is the bottom of the picture.
+record Target
+  local const dev: Device
+  local const fbo: Resource
+  local const depth_stencil: Resource?
+  --- The color texture (sample it in a later pass, or show it).
+  const color: Texture
+  --- Width in pixels.
+  const width: integer
+  --- Height in pixels.
+  const height: integer
+  --- Alpha is 1 everywhere and no pass can change it.
+  const opaque: boolean
+  --- Has a depth + stencil buffer.
+  const depth: boolean
+  local closed: boolean
+end
+
+--- A target drawing into `color` (a `FORMAT_RGBA8` texture of this device).
+--
+-- Opacity belongs to the color texture: its first target decides it, and every later target
+-- of the same texture must agree (`gpu.opaque_mismatch` otherwise). An opaque texture is
+-- cleared to (0, 0, 0, 1) when it first becomes opaque (not again for a second target), and
+-- every pass into an opaque target writes red, green and blue only, clears included,
+-- whatever shaders and blend modes do.
+-- @param depth Add a D24S8 depth + stencil buffer.
+-- @param opaque Default: what the texture already is (plain for a new texture).
+function Device:create_target(color: Texture, depth: boolean?, opaque: boolean?): Target
+  if color.dev ~= self then fail("gpu.device", "create_target: the texture belongs to another device") end
+  if color.closed then fail("gpu.closed", "create_target: texture used after close") end
+  if color.format ~= FORMAT_RGBA8 then
+    fail("gpu.unsupported", "create_target: only FORMAT_RGBA8 textures can be drawn into")
+  end
+  local want = color.opacity == OPACITY_OPAQUE
+  if opaque ~= nil then want = opaque end
+  if color.opacity ~= OPACITY_UNASSIGNED and (color.opacity == OPACITY_OPAQUE) ~= want then
+    fail("gpu.opaque_mismatch", "create_target: the texture is already " ..
+      ((color.opacity == OPACITY_OPAQUE) and "opaque" or "plain"))
+  end
+  const with_depth = depth == true
+  const ticket = self:enter("create_target")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then self:rollback(staged) end
+  self:drain_errors()
+  const fbo = self:make(staged, KIND_FRAMEBUFFER, be_create(self.be, KIND_FRAMEBUFFER), "create_target")
+  local ds: Resource? = nil
+  local ds_handle: Handle? = nil
+  if with_depth then
+    const r = self:make(staged, KIND_RENDERBUFFER, be_create(self.be, KIND_RENDERBUFFER), "create_target")
+    ds = r
+    ds_handle = r.handle
+  end
+  const status = be_target_attach(self.be, fbo.handle, color.handle, ds_handle, color.width, color.height)
+  if status ~= 0 then fail("gpu.framebuffer", strings.format("create_target: framebuffer incomplete (0x%04X)", status)) end
+  const clear_now = want and not color.alpha_ready
+  if clear_now then be_target_clear(self.be, fbo.handle, 0.0, 0.0, 0.0, 1.0) end
+  self:commit(staged, "create_target")
+  committed = true
+  if color.opacity == OPACITY_UNASSIGNED then
+    if want then color.opacity = OPACITY_OPAQUE else color.opacity = OPACITY_PLAIN end
+  end
+  if clear_now then color.alpha_ready = true end
+  return Target { dev = self, fbo = fbo, depth_stencil = ds, color = color, width = color.width,
+                  height = color.height, opaque = want, depth = with_depth, closed = false }
+end
+
+--- Whether the target can be drawn into now: not closed, its color texture not closed, and its
+-- device live.
+function Target:is_usable(): boolean
+  return not self.closed and not self.color.closed and self.dev:is_live()
+end
+
+--- Whether `close` ran (or the device was closed).
+function Target:is_closed(): boolean
+  return self.closed or self.dev.closed
+end
+
+--- Deletes the framebuffer and the depth + stencil buffer; the color texture stays. Idempotent;
+-- never raises.
+function Target:close()
+  if self.closed then return end
+  self.closed = true
+  self.dev:forget_object()
+  self.dev:discard(self.fbo)
+  const ds? = self.depth_stencil
+  if ds ~= nil then self.dev:discard(ds) end
+end
+
+local function Device:check_target(target: Target, op: string)
+  if target.dev ~= self then fail("gpu.device", op .. ": the target belongs to another device") end
+  if target.closed then fail("gpu.closed", op .. ": target used after close") end
+  if target.color.closed then fail("gpu.closed", op .. ": the target's color texture was closed") end
+end
+
+--- The target's pixels as straight RGBA bytes, rows top to bottom (tests, snapshots). Not
+-- inside a pass. In the browser the page must compose the capture grant.
+function Device:read_pixels(target: Target): string
+  self:check_target(target, "read_pixels")
+  const ticket = self:enter("read_pixels")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  return be_read_pixels(self.be, target.fbo.handle, target.width, target.height)
+end

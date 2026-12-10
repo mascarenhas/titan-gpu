@@ -1,0 +1,93 @@
+-- Contributor of `gpu` (native): the OpenGL enums the native backend uses.
+
+local const GL_VERSION: integer = 0x1F02
+local const GL_RENDERER: integer = 0x1F01
+local const GL_MAX_TEXTURE_SIZE: integer = 0x0D33
+local const GL_MAX_RENDERBUFFER_SIZE: integer = 0x84E8
+local const GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: integer = 0x8A34
+local const GL_MAX_UNIFORM_BLOCK_SIZE: integer = 0x8A30
+local const GL_MAX_VERTEX_ATTRIBS: integer = 0x8869
+local const GL_MAX_TEXTURE_IMAGE_UNITS: integer = 0x8872
+local const GL_MAX_VERTEX_UNIFORM_BLOCKS: integer = 0x8A2B
+local const GL_MAX_FRAGMENT_UNIFORM_BLOCKS: integer = 0x8A2D
+local const GL_MAX_UNIFORM_BUFFER_BINDINGS: integer = 0x8A2F
+
+local const GL_BLEND: integer = 0x0BE2
+local const GL_SCISSOR_TEST: integer = 0x0C11
+local const GL_DEPTH_TEST: integer = 0x0B71
+local const GL_CULL_FACE: integer = 0x0B44
+local const GL_STENCIL_TEST: integer = 0x0B90
+local const GL_RASTERIZER_DISCARD: integer = 0x8C89
+local const GL_SAMPLE_COVERAGE: integer = 0x80A0
+local const GL_SAMPLE_ALPHA_TO_COVERAGE: integer = 0x809E
+local const GL_POLYGON_OFFSET_FILL: integer = 0x8037
+
+local const GL_FRONT: integer = 0x0404
+local const GL_BACK: integer = 0x0405
+local const GL_CCW: integer = 0x0901
+
+local const GL_TEXTURE_2D: integer = 0x0DE1
+local const GL_TEXTURE0: integer = 0x84C0
+local const GL_TEXTURE_MIN_FILTER: integer = 0x2801
+local const GL_TEXTURE_MAG_FILTER: integer = 0x2800
+local const GL_TEXTURE_WRAP_S: integer = 0x2802
+local const GL_TEXTURE_WRAP_T: integer = 0x2803
+local const GL_TEXTURE_MAX_LEVEL: integer = 0x813D
+local const GL_LINEAR: integer = 0x2601
+
+local const GL_RGBA: integer = 0x1908
+local const GL_RED: integer = 0x1903
+local const GL_RGBA8: integer = 0x8058
+local const GL_SRGB8_ALPHA8: integer = 0x8C43
+local const GL_R8: integer = 0x8229
+local const GL_UNSIGNED_BYTE: integer = 0x1401
+
+local const GL_UNPACK_ALIGNMENT: integer = 0x0CF5
+local const GL_UNPACK_ROW_LENGTH: integer = 0x0CF2
+local const GL_UNPACK_SKIP_ROWS: integer = 0x0CF3
+local const GL_UNPACK_SKIP_PIXELS: integer = 0x0CF4
+local const GL_PACK_ALIGNMENT: integer = 0x0D05
+local const GL_PACK_ROW_LENGTH: integer = 0x0D02
+local const GL_PACK_SKIP_ROWS: integer = 0x0D03
+local const GL_PACK_SKIP_PIXELS: integer = 0x0D04
+
+local const GL_ARRAY_BUFFER: integer = 0x8892
+local const GL_ELEMENT_ARRAY_BUFFER: integer = 0x8893
+local const GL_UNIFORM_BUFFER: integer = 0x8A11
+local const GL_COPY_WRITE_BUFFER: integer = 0x8F37
+local const GL_PIXEL_PACK_BUFFER: integer = 0x88EB
+local const GL_PIXEL_UNPACK_BUFFER: integer = 0x88EC
+local const GL_STATIC_DRAW: integer = 0x88E4
+local const GL_DYNAMIC_DRAW: integer = 0x88E8
+
+local const GL_VERTEX_SHADER: integer = 0x8B31
+local const GL_FRAGMENT_SHADER: integer = 0x8B30
+local const GL_COMPILE_STATUS: integer = 0x8B81
+local const GL_LINK_STATUS: integer = 0x8B82
+local const GL_INFO_LOG_LENGTH: integer = 0x8B84
+local const GL_ACTIVE_ATTRIBUTES: integer = 0x8B89
+local const GL_ACTIVE_ATTRIBUTE_MAX_LENGTH: integer = 0x8B8A
+local const GL_ACTIVE_UNIFORMS: integer = 0x8B86
+local const GL_ACTIVE_UNIFORM_MAX_LENGTH: integer = 0x8B87
+local const GL_ACTIVE_UNIFORM_BLOCKS: integer = 0x8A36
+local const GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH: integer = 0x8A35
+
+local const GL_FRAMEBUFFER: integer = 0x8D40
+local const GL_RENDERBUFFER: integer = 0x8D41
+local const GL_COLOR_ATTACHMENT0: integer = 0x8CE0
+local const GL_DEPTH_STENCIL_ATTACHMENT: integer = 0x821A
+local const GL_DEPTH24_STENCIL8: integer = 0x88F0
+local const GL_FRAMEBUFFER_COMPLETE: integer = 0x8CD5
+
+local const GL_COLOR_BUFFER_BIT: integer = 0x4000
+local const GL_DEPTH_BUFFER_BIT: integer = 0x0100
+local const GL_STENCIL_BUFFER_BIT: integer = 0x0400
+
+-- Indexed by the public constants.
+local const GL_MODES: {integer} = { 0x0004, 0x0005, 0x0001, 0x0003 }
+local const GL_FILTERS: {integer} = { 0x2600, 0x2601 }
+local const GL_WRAPS: {integer} = { 0x812F, 0x2901, 0x8370 }
+local const GL_COMPARES: {integer} = { 0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0206, 0x0207 }
+local const GL_STENCIL_OPS: {integer} = { 0x1E00, 0, 0x1E01, 0x1E02, 0x1E03, 0x150A, 0x8507, 0x8508 }
+local const GL_FACTORS: {integer} = { 0, 1, 0x0300, 0x0301, 0x0306, 0x0307, 0x0302, 0x0303, 0x0304, 0x0305 }
+local const GL_EQUATIONS: {integer} = { 0x8006, 0x800A, 0x800B, 0x8007, 0x8008 }

@@ -1,0 +1,511 @@
+-- gpu conformance: what passes draw, checked against computed bytes on the EGL host.
+local egl = import "egl_host"
+local gpu = import "gpu"
+local math = import "math"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+local function scaled(x: float): integer
+  return math.tointeger(math.floor(x * 255.0 + 0.5)) or 0
+end
+
+function test_open_describe(context: test.Context)
+  local _, dev = s.fresh()
+  context:log("device: " .. dev:describe() .. (dev.es and " [GLSL ES 3.00]" or " [GLSL 3.30 core]"))
+  test.assert(dev.backend == "opengl", "backend")
+  test.assert(strings.find(dev:describe(), egl.describe(), 1, true) == 1, "describe matches the context")
+  const lim = dev:limits()
+  test.assert(lim.max_texture_size >= 2048 and lim.max_texture_size <= 16384, "max_texture_size")
+  test.assert(lim.uniform_alignment >= 1 and lim.uniform_alignment <= 256, "uniform_alignment")
+  test.assert(lim.max_uniform_block_size >= 16384, "max_uniform_block_size")
+  test.assert(lim.max_uniform_slots == 8 and lim.max_sampler_slots == 8, "slots")
+  test.assert(lim.max_vertex_attributes == 16 and lim.max_vertex_stride == 255, "attributes")
+end
+
+-- C-2 / C-3: uploaded row 0 is v = 0; a target's row 0 is the bottom; read_pixels is top-down.
+function test_row_order(_: test.Context)
+  local _, dev = s.fresh()
+  const tex = dev:create_texture(2, 2, s.texels(2, 255, 0, 0, 255) .. s.texels(2, 0, 0, 255, 255))
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST)
+  const shader = dev:create_shader(s.FULLSCREEN_VS, [[
+uniform sampler2D image;
+in vec2 v_uv;
+out vec4 o;
+void main() { o = texture(image, v_uv); }
+]])
+  const pipeline = dev:create_pipeline { shader = shader, samplers = { "image" } }
+  const target = s.plain_target(dev, 2, 2)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_texture(0, tex, sampler)
+    p:draw(0, 3)
+  end)
+  const px = dev:read_pixels(target)
+  s.expect_pixel(px, 2, 0, 0, 0, 0, 255, 255, "top row (v = 1)")
+  s.expect_pixel(px, 2, 1, 1, 255, 0, 0, 255, "bottom row (v = 0)")
+  -- Sampling a target in a later pass needs no flip.
+  const copy = s.plain_target(dev, 2, 2)
+  dev:pass(copy, function (p)
+    p:set_pipeline(pipeline)
+    p:set_texture(0, target.color, sampler)
+    p:draw(0, 3)
+  end)
+  test.assert(dev:read_pixels(copy) == px, "a target sampled into another keeps its rows")
+end
+
+function test_vertex_id_and_clear(_: test.Context)
+  local _, dev = s.fresh()
+  const target = s.plain_target(dev, 8, 8)
+  dev:pass(target, function (_) end, gpu.rgba(0.0, 1.0, 0.0, 1.0))
+  s.expect_pixel(dev:read_pixels(target), 8, 3, 3, 0, 255, 0, 255, "clear")
+  const pipeline = s.paint_pipeline(dev)
+  s.fill(dev, target, pipeline, s.paint(dev, 1.0, 0.0, 1.0, 1.0))
+  const px = dev:read_pixels(target)
+  for y = 0, 7 do
+    for x = 0, 7 do s.expect_pixel(px, 8, x, y, 255, 0, 255, 255, "gl_VertexID triangle covers the target") end
+  end
+end
+
+local const QUAD_VS: string = [[
+in vec2 pos;
+in vec4 color;
+in vec2 shift;
+out vec4 v_color;
+void main() {
+  v_color = color;
+  gl_Position = vec4(pos * 0.5 + shift, 0.0, 1.0);
+}
+]]
+
+local const COLOR_FS: string = [[
+in vec4 v_color;
+out vec4 o;
+void main() { o = v_color; }
+]]
+
+-- Per-vertex float2 + ubyte4 attributes, per-instance float2 offsets; indexed and not.
+function test_attributes_instancing_indices(_: test.Context)
+  local _, dev = s.fresh()
+  const shader = dev:create_shader(QUAD_VS, COLOR_FS)
+  const vertices = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2), gpu.attr("color", gpu.ATTR_UBYTE4_NORM) })
+  test.assert(vertices.stride == 12 and vertices.attributes[2].offset == 8, "packed layout")
+  const instances = gpu.vertex_layout({ gpu.attr("shift", gpu.ATTR_FLOAT2) })
+  const pipeline = dev:create_pipeline { shader = shader, vertices = vertices, instances = instances }
+  -- A quad covering one quadrant around (0, 0): (-1,-1)..(1,1) scaled by 0.5.
+  const quad = strings.pack("<ffBBBBffBBBBffBBBBffBBBB",
+    -1.0, -1.0, 255, 0, 0, 255, 1.0, -1.0, 255, 0, 0, 255, 1.0, 1.0, 255, 0, 0, 255, -1.0, 1.0, 255, 0, 0, 255)
+  const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, #quad)
+  vbuf:write(0, quad)
+  const shifts = gpu.floats(4)
+  shifts:set2(0, -0.5, -0.5)
+  shifts:set2(2, 0.5, 0.5)
+  const ibuf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  ibuf:write_floats(0, shifts)
+  const idx = gpu.indices(6)
+  idx:set3(0, 0, 1, 2)
+  idx:set3(3, 0, 2, 3)
+  const index = dev:create_buffer(gpu.BUFFER_INDEX, 24)
+  index:write_indices(0, idx)
+  const target = s.plain_target(dev, 8, 8)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_vertices(vbuf)
+    p:set_instances(ibuf)
+    p:set_indices(index)
+    p:draw_indexed(0, 6, 2)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  local px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 1, 6, 255, 0, 0, 255, "instance 0: bottom-left quadrant")
+  s.expect_pixel(px, 8, 6, 1, 255, 0, 0, 255, "instance 1: top-right quadrant")
+  s.expect_pixel(px, 8, 1, 1, 0, 0, 0, 255, "top-left stays clear")
+  s.expect_pixel(px, 8, 6, 6, 0, 0, 0, 255, "bottom-right stays clear")
+  -- Non-indexed, one instance with a vertex offset: the triangle (0, 1, 2) of the quad only.
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_vertices(vbuf)
+    p:set_instances(ibuf, 8)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 7, 3, 255, 0, 0, 255, "lower-right triangle of the shifted quad")
+  s.expect_pixel(px, 8, 4, 0, 0, 0, 0, 255, "upper-left triangle not drawn")
+end
+
+local const DEPTH_VS: string = [[
+layout(std140) uniform Paint { vec4 color; };
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, color.a, 1.0);
+}
+]]
+
+local const DEPTH_FS: string = [[
+layout(std140) uniform Paint { vec4 color; };
+out vec4 o;
+void main() { o = vec4(color.rgb, 1.0); }
+]]
+
+function test_depth_order(_: test.Context)
+  local _, dev = s.fresh()
+  const shader = dev:create_shader(DEPTH_VS, DEPTH_FS)
+  const pipeline = dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT }, depth_test = true,
+                                         depth_write = true, depth_compare = gpu.COMPARE_LESS }
+  const near_red = s.paint(dev, 1.0, 0.0, 0.0, -0.5)
+  const far_blue = s.paint(dev, 0.0, 0.0, 1.0, 0.5)
+  const target = s.plain_target(dev, 4, 4, true)
+  for order = 1, 2 do
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      if order == 1 then p:set_uniforms(0, near_red) else p:set_uniforms(0, far_blue) end
+      p:draw(0, 3)
+      if order == 1 then p:set_uniforms(0, far_blue) else p:set_uniforms(0, near_red) end
+      p:draw(0, 3)
+    end, gpu.rgba(0.0, 0.0, 0.0, 1.0), true)
+    s.expect_pixel(dev:read_pixels(target), 4, 1, 1, 255, 0, 0, 255, "the nearer triangle wins, order " .. order)
+  end
+end
+
+local record BlendCase
+  const name: string
+  const mode: gpu.Blend
+  const r: float
+  const g: float
+  const b: float
+  const a: float
+end
+
+function test_blend_presets(_: test.Context)
+  local _, dev = s.fresh()
+  -- Source (0.8, 0.4, 0.2, 0.5) over destination (0.2, 0.6, 0.4, 0.5).
+  const sr, sg, sb, sa = 0.8, 0.4, 0.2, 0.5
+  const dr, dg, db, da = 0.2, 0.6, 0.4, 0.5
+  const cases = {
+    BlendCase { name = "opaque", mode = gpu.BLEND_OPAQUE, r = sr, g = sg, b = sb, a = sa },
+    BlendCase { name = "alpha", mode = gpu.BLEND_ALPHA, r = sr * sa + dr * (1.0 - sa), g = sg * sa + dg * (1.0 - sa),
+                b = sb * sa + db * (1.0 - sa), a = sa + da * (1.0 - sa) },
+    BlendCase { name = "premultiplied", mode = gpu.BLEND_PREMULTIPLIED, r = sr + dr * (1.0 - sa),
+                g = sg + dg * (1.0 - sa), b = sb + db * (1.0 - sa), a = sa + da * (1.0 - sa) },
+    BlendCase { name = "additive", mode = gpu.BLEND_ADDITIVE, r = sr * sa + dr, g = sg * sa + dg, b = sb * sa + db,
+                a = da },
+    BlendCase { name = "multiply", mode = gpu.BLEND_MULTIPLY, r = sr * dr, g = sg * dg, b = sb * db, a = da },
+    BlendCase { name = "max", mode = gpu.blend(gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ONE,
+                                               gpu.EQUATION_MAX), r = sr, g = dg, b = db, a = sa },
+    BlendCase { name = "reverse subtract", mode = gpu.blend(gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ZERO,
+                                                            gpu.FACTOR_ONE, gpu.EQUATION_REVERSE_SUBTRACT),
+                r = 0.0, g = dg - sg, b = db - sb, a = da },
+  }
+  const src = s.paint(dev, sr, sg, sb, sa)
+  const target = s.plain_target(dev, 2, 2)
+  for i = 1, #cases do
+    const c = cases[i]
+    const pipeline = s.paint_pipeline(dev, c.mode)
+    s.fill(dev, target, pipeline, src, gpu.rgba(dr, dg, db, da))
+    s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(c.r), scaled(c.g), scaled(c.b), scaled(c.a), c.name, 3)
+    pipeline:close()
+  end
+end
+
+-- GDR-04 / B4: an opaque target's alpha is 1 whatever clears and shaders write.
+function test_opaque_and_plain_alpha(_: test.Context)
+  local _, dev = s.fresh()
+  const opaque = dev:create_target(dev:create_texture(4, 4), false, true)
+  test.assert(opaque.opaque, "opaque flag")
+  s.expect_pixel(dev:read_pixels(opaque), 4, 2, 2, 0, 0, 0, 255, "an opaque target starts opaque black")
+  dev:pass(opaque, function (_) end, gpu.rgba(1.0, 0.0, 0.0, 0.25))
+  s.expect_pixel(dev:read_pixels(opaque), 4, 2, 2, 255, 0, 0, 255, "a translucent clear keeps alpha 1")
+  const pipeline = s.paint_pipeline(dev)
+  const quarter = s.paint(dev, 0.0, 1.0, 0.0, 0.25)
+  s.fill(dev, opaque, pipeline, quarter)
+  s.expect_pixel(dev:read_pixels(opaque), 4, 2, 2, 0, 255, 0, 255, "a shader writing alpha 0.25 keeps alpha 1")
+  const plain = s.plain_target(dev, 4, 4)
+  test.assert(not plain.opaque, "plain flag")
+  s.expect_pixel(dev:read_pixels(plain), 4, 2, 2, 0, 0, 0, 0, "a new texture is transparent black")
+  s.fill(dev, plain, pipeline, quarter)
+  s.expect_pixel(dev:read_pixels(plain), 4, 2, 2, 0, 255, 0, 64, "a plain target stores alpha")
+  -- Blending against an opaque target reads destination alpha 1.
+  const over = s.paint_pipeline(dev, gpu.BLEND_ALPHA)
+  const half_white = s.paint(dev, 1.0, 1.0, 1.0, 0.5)
+  dev:pass(opaque, function (p)
+    p:set_pipeline(over)
+    p:set_uniforms(0, half_white)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(dev:read_pixels(opaque), 4, 1, 1, 128, 128, 128, 255, "alpha blend over an opaque target")
+end
+
+-- B4: opacity belongs to the color texture, in both sibling orders.
+function test_opacity_belongs_to_the_texture(_: test.Context)
+  local _, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  -- Opaque first: a plain sibling is refused, a compatible one inherits and does not reclear.
+  const a = dev:create_texture(4, 4)
+  const a1 = dev:create_target(a, false, true)
+  s.fill(dev, a1, pipeline, s.paint(dev, 1.0, 0.0, 0.0, 0.25))
+  s.expect("gpu.opaque_mismatch", function () dev:create_target(a, false, false) end, "plain sibling of opaque")
+  const a2 = dev:create_target(a)
+  test.assert(a2.opaque, "a sibling inherits opacity")
+  s.expect_pixel(dev:read_pixels(a2), 4, 0, 0, 255, 0, 0, 255, "a compatible sibling does not reclear")
+  dev:pass(a2, function (_) end, gpu.rgba(0.0, 0.0, 1.0, 0.0))
+  s.expect_pixel(dev:read_pixels(a1), 4, 0, 0, 0, 0, 255, 255, "a sibling clear keeps alpha 1")
+  s.expect("gpu.opaque", function () a:write(0, 0, 1, 1, s.texels(1, 1, 2, 3, 4)) end, "write to opaque")
+  -- Plain first: an opaque sibling is refused.
+  const b = dev:create_texture(4, 4)
+  const b1 = dev:create_target(b)
+  test.assert(not b1.opaque, "default is plain")
+  s.expect("gpu.opaque_mismatch", function () dev:create_target(b, false, true) end, "opaque sibling of plain")
+  -- An independent translucent texture is unaffected.
+  const c = s.plain_target(dev, 4, 4)
+  dev:pass(c, function (_) end, gpu.rgba(0.0, 1.0, 0.0, 0.25))
+  s.expect_pixel(dev:read_pixels(c), 4, 0, 0, 0, 255, 0, 64, "translucent intermediate")
+  b:write(0, 0, 1, 1, s.texels(1, 9, 8, 7, 6))
+  s.expect_pixel(dev:read_pixels(b1), 4, 0, 3, 9, 8, 7, 6, "a plain texture takes writes")
+  -- Only RGBA8 can be drawn into.
+  s.expect("gpu.unsupported", function () dev:create_target(dev:create_texture(2, 2, nil, gpu.FORMAT_R8)) end, "R8")
+  s.expect("gpu.unsupported", function ()
+    dev:create_target(dev:create_texture(2, 2, nil, gpu.FORMAT_RGBA8_SRGB))
+  end, "sRGB")
+  -- Closing the texture ends every target of it.
+  a:close()
+  test.assert(not a1:is_usable() and not a2:is_usable(), "targets die with their texture")
+  s.expect("gpu.closed", function () dev:pass(a2, function (_) end) end, "pass into a target of a closed texture")
+end
+
+local const SAMPLE_FS: string = [[
+uniform sampler2D one;
+uniform sampler2D two;
+layout(std140) uniform Map { vec4 scale_bias; };
+out vec4 o;
+void main() {
+  float u = gl_FragCoord.x * scale_bias.x + scale_bias.y;
+  vec4 a = texture(one, vec2(u, 0.5));
+  vec4 b = texture(two, vec2(u, 0.5));
+  o = gl_FragCoord.y < 1.0 ? a : b;
+}
+]]
+
+-- Samplers are separate from textures: one texture read two ways in one pass.
+function test_samplers(_: test.Context)
+  local _, dev = s.fresh()
+  const tex = dev:create_texture(2, 1, s.texels(1, 255, 0, 0, 255) .. s.texels(1, 0, 0, 255, 255))
+  const shader = dev:create_shader(s.FULLSCREEN_VS, SAMPLE_FS)
+  const pipeline = dev:create_pipeline { shader = shader, samplers = { "one", "two" },
+                                         uniform_blocks = { gpu.UniformBlock { name = "Map", byte_size = 16 } } }
+  const target = s.plain_target(dev, 8, 2)
+  const run = function (one: gpu.Sampler, two: gpu.Sampler, scale: float, bias: float): string
+    const map = dev:create_buffer(gpu.BUFFER_UNIFORM, 16)
+    map:write(0, strings.pack("<ffff", scale, bias, 0.0, 0.0))
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      p:set_uniforms(0, map)
+      p:set_texture(0, tex, one)
+      p:set_texture(1, tex, two)
+      p:draw(0, 3)
+    end)
+    map:close()
+    return dev:read_pixels(target)
+  end
+  -- u = x / 4 - 0.5 at pixel centers: x = 0.5 -> -0.375, x = 7.5 -> 1.375.
+  const repeat_ = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_REPEAT, gpu.WRAP_CLAMP)
+  const clamp = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  const mirror = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_MIRROR, gpu.WRAP_CLAMP)
+  local px = run(repeat_, clamp, 0.25, -0.5)
+  -- Row 1 from the top is gl_FragCoord.y < 1 (the bottom row): sampler `one`.
+  s.expect_pixel(px, 8, 0, 1, 0, 0, 255, 255, "repeat at u = -0.375")
+  s.expect_pixel(px, 8, 7, 1, 255, 0, 0, 255, "repeat at u = 1.375")
+  s.expect_pixel(px, 8, 0, 0, 255, 0, 0, 255, "clamp at u = -0.375")
+  s.expect_pixel(px, 8, 7, 0, 0, 0, 255, 255, "clamp at u = 1.375")
+  px = run(mirror, clamp, 0.25, -0.5)
+  s.expect_pixel(px, 8, 0, 1, 255, 0, 0, 255, "mirror at u = -0.375")
+  s.expect_pixel(px, 8, 7, 1, 0, 0, 255, 255, "mirror at u = 1.375")
+  -- Filtering: u = x / 8; pixel 3 samples u = 0.4375, between the texel centers.
+  const linear = dev:create_sampler(gpu.FILTER_LINEAR)
+  px = run(linear, clamp, 0.125, 0.0)
+  const lr, _, lb, _ = s.pixel(px, 8, 3, 1)
+  test.assert(s.near(lr, 159, 3) and s.near(lb, 96, 3), "linear filtering blends texels: " .. lr .. ", " .. lb)
+  s.expect_pixel(px, 8, 3, 0, 255, 0, 0, 255, "nearest filtering picks a texel")
+  test.assert(linear.filter == gpu.FILTER_LINEAR and mirror.wrap_u == gpu.WRAP_MIRROR, "sampler fields")
+end
+
+local const TEXEL_FS: string = [[
+uniform sampler2D image;
+in vec2 v_uv;
+out vec4 o;
+void main() { o = texture(image, v_uv); }
+]]
+
+-- B5: byte sizes follow the format; R8 samples as (r, 0, 0, 1); sRGB decodes when sampled.
+function test_texture_formats(_: test.Context)
+  local _, dev = s.fresh()
+  s.expect("gpu.range", function () dev:create_texture(4, 4, strings.rep("x", 64), gpu.FORMAT_R8) end, "R8 size")
+  s.expect("gpu.range", function () dev:create_texture(4, 4, strings.rep("x", 16)) end, "RGBA8 size")
+  const r8 = dev:create_texture(4, 4, strings.rep(strings.char(200), 16), gpu.FORMAT_R8)
+  r8:write(1, 1, 2, 2, strings.rep(strings.char(50), 4))
+  s.expect("gpu.range", function () r8:write(0, 0, 2, 2, strings.rep("x", 16)) end, "R8 write size")
+  const srgb = dev:create_texture(2, 2, s.texels(4, 188, 188, 188, 128), gpu.FORMAT_RGBA8_SRGB)
+  const linear = dev:create_texture(2, 2, s.texels(4, 188, 188, 188, 128))
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST)
+  const shader = dev:create_shader(s.FULLSCREEN_VS, TEXEL_FS)
+  const pipeline = dev:create_pipeline { shader = shader, samplers = { "image" } }
+  const target = s.plain_target(dev, 4, 4)
+  const show = function (tex: gpu.Texture): string
+    dev:pass(target, function (p)
+      p:set_pipeline(pipeline)
+      p:set_texture(0, tex, sampler)
+      p:draw(0, 3)
+    end)
+    return dev:read_pixels(target)
+  end
+  local px = show(r8)
+  s.expect_pixel(px, 4, 0, 0, 200, 0, 0, 255, "R8 outside the write")
+  s.expect_pixel(px, 4, 1, 1, 50, 0, 0, 255, "R8 inside the write")
+  px = show(srgb)
+  s.expect_pixel(px, 4, 0, 0, 128, 128, 128, 128, "sRGB 188 decodes to linear 0.5; alpha is not encoded", 3)
+  px = show(linear)
+  s.expect_pixel(px, 4, 0, 0, 188, 188, 188, 128, "RGBA8 is not decoded")
+end
+
+local const BLOCKS_FS: string = [[
+layout(std140) uniform Tint { vec4 tint; float scale; };
+layout(std140) uniform Extra { vec2 unused; vec3 color; float bias; };
+out vec4 o;
+void main() { o = vec4(color * scale + tint.rgb + vec3(bias), 1.0); }
+]]
+
+-- Two uniform slots, the second at a nonzero aligned offset; std140 vec3 + float packing.
+function test_uniform_blocks(_: test.Context)
+  local _, dev = s.fresh()
+  const shader = dev:create_shader(s.FULLSCREEN_VS, BLOCKS_FS)
+  const pipeline = dev:create_pipeline { shader = shader, uniform_blocks = {
+    gpu.UniformBlock { name = "Tint", byte_size = 20 }, gpu.UniformBlock { name = "Extra", byte_size = 32 } } }
+  const scale = gpu.floats(8)
+  scale:set4(0, 0.0, 0.0, 0.5, 0.0)
+  scale:set(4, 0.5)
+  const tint_block = dev:create_buffer(gpu.BUFFER_UNIFORM, 32)
+  tint_block:write_floats(0, scale)
+  const align = dev:limits().uniform_alignment
+  const extra = dev:create_buffer(gpu.BUFFER_UNIFORM, align + 32)
+  -- Junk at offset 0; the block at `align`: unused vec2 (0..7), vec3 color at 16, float bias at 28.
+  extra:write(0, strings.rep(strings.pack("<f", 9.0), align // 4))
+  extra:write(align, strings.pack("<ffffffff", 7.0, 7.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.25))
+  const target = s.plain_target(dev, 2, 2)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, tint_block)
+    p:set_uniforms(1, extra, align, 32)
+    p:draw(0, 3)
+  end)
+  -- color * 0.5 + tint + 0.25 = (0.5 + 0.25, 0.25 + 0.25, 0.5 + 0.25)
+  s.expect_pixel(dev:read_pixels(target), 2, 0, 0, 191, 128, 191, 255, "std140 members read back")
+end
+
+function test_scissor_and_viewport(_: test.Context)
+  local _, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  const target = s.plain_target(dev, 8, 8)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, red)
+    p:set_scissor(0, 0, 4, 2)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  local px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 1, 7, 255, 0, 0, 255, "inside the scissor (bottom-left)")
+  s.expect_pixel(px, 8, 1, 4, 0, 0, 0, 255, "above the scissor")
+  s.expect_pixel(px, 8, 6, 7, 0, 0, 0, 255, "right of the scissor")
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, red)
+    p:set_viewport(4, 4, 4, 4)
+    p:draw(0, 3)
+    p:set_scissor(0, 0, 0, 0)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 6, 1, 255, 0, 0, 255, "inside the viewport (top-right)")
+  s.expect_pixel(px, 8, 1, 6, 0, 0, 0, 255, "outside the viewport")
+end
+
+-- B6: a stencil-only mask pass (color_write = false) leaves every channel; a fill tests it.
+function test_stencil_mask(_: test.Context)
+  local _, dev = s.fresh()
+  const target = s.plain_target(dev, 8, 8, true)
+  test.assert(target.depth, "depth + stencil target")
+  -- A strip of 4 vertices: the whole target, or its left half when the block's alpha is < 0.5.
+  const shader = dev:create_shader([[
+layout(std140) uniform Paint { vec4 color; };
+void main() {
+  vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+  float x = color.a < 0.5 ? p.x - 1.0 : p.x * 2.0 - 1.0;
+  gl_Position = vec4(x, p.y * 2.0 - 1.0, 0.0, 1.0);
+}
+]], s.PAINT_FS)
+  const mask = dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT }, color_write = false,
+                                     topology = gpu.TOPOLOGY_TRIANGLE_STRIP,
+                                     stencil = gpu.stencil(gpu.COMPARE_ALWAYS, gpu.STENCIL_REPLACE) }
+  const fill = dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT },
+                                     topology = gpu.TOPOLOGY_TRIANGLE_STRIP,
+                                     stencil = gpu.stencil(gpu.COMPARE_EQUAL, gpu.STENCIL_KEEP) }
+  -- The mask's block has alpha 0: it covers the left half.
+  const left = s.paint(dev, 0.0, 1.0, 0.0, 0.0)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  dev:pass(target, function (p)
+    p:set_stencil_reference(1)
+    p:set_pipeline(mask)
+    p:set_uniforms(0, left)
+    p:draw(0, 4)
+  end, gpu.rgba(0.0, 0.0, 1.0, 0.5), false, 0)
+  local px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 1, 4, 0, 0, 255, 128, "the mask pass leaves color and alpha")
+  dev:pass(target, function (p)
+    p:set_pipeline(fill)
+    p:set_stencil_reference(1)
+    p:set_uniforms(0, red)
+    p:draw(0, 4)
+  end)
+  px = dev:read_pixels(target)
+  s.expect_pixel(px, 8, 1, 4, 255, 0, 0, 255, "inside the mask")
+  s.expect_pixel(px, 8, 6, 4, 0, 0, 255, 128, "outside the mask")
+  -- Clearing the stencil buffer removes the mask.
+  const green = s.paint(dev, 0.0, 1.0, 0.0, 1.0)
+  dev:pass(target, function (p)
+    p:set_pipeline(fill)
+    p:set_stencil_reference(1)
+    p:set_uniforms(0, green)
+    p:draw(0, 4)
+  end, nil, false, 0)
+  s.expect_pixel(dev:read_pixels(target), 8, 1, 4, 255, 0, 0, 255, "a cleared stencil passes nothing at ref 1")
+end
+
+-- Streaming: a dynamic buffer rewritten between passes.
+function test_streaming(_: test.Context)
+  local _, dev = s.fresh()
+  const pipeline = s.paint_pipeline(dev)
+  const buf = dev:create_buffer(gpu.BUFFER_UNIFORM, 16, true)
+  const data = gpu.floats(4)
+  const target = s.plain_target(dev, 2, 2)
+  for i = 1, 3 do
+    data:set4(0, i / 4.0, 0.0, 1.0 - i / 4.0, 1.0)
+    buf:write_floats(0, data)
+    s.fill(dev, target, pipeline, buf)
+    s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(i / 4.0), 0, scaled(1.0 - i / 4.0), 255, "frame " .. i)
+  end
+end
+
+-- The host's own framebuffer: screen_pass draws into it and leaves it bound.
+function test_screen_pass(_: test.Context)
+  local _, dev = s.fresh()
+  const fbo = egl.bind_framebuffer(true)
+  const pipeline = s.paint_pipeline(dev)
+  const green = s.paint(dev, 0.0, 1.0, 0.0, 1.0)
+  dev:screen_pass(64, 64, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, green)
+    p:set_viewport(0, 0, 32, 32)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
+  test.assert(egl.check_baseline(0, 1, fbo) == "", "screen_pass leaves the host's framebuffer")
+  test.assert(egl.pixel(5, 5) == 0x00FF00FF, "drawn into the host's framebuffer")
+  test.assert(egl.pixel(50, 50) == 0x0000FFFF, "cleared")
+  egl.bind_framebuffer(false)
+end

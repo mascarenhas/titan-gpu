@@ -1,0 +1,181 @@
+-- Contributor of `gpu`: textures and samplers.
+
+-- Opacity of a color allocation, locked by its first Target (or at borrow).
+local const OPACITY_UNASSIGNED: integer = 0
+local const OPACITY_PLAIN: integer = 1
+local const OPACITY_OPAQUE: integer = 2
+
+local function bytes_per_pixel(format: integer): integer
+  if format == FORMAT_R8 then return 1 end
+  return 4
+end
+
+--- A 2D texture with one level. Row 0 of uploaded pixels is v = 0.
+record Texture
+  local const dev: Device
+  local const res: Resource?
+  local const handle: Handle
+  --- Width in texels.
+  const width: integer
+  --- Height in texels.
+  const height: integer
+  --- `FORMAT_RGBA8`, `FORMAT_RGBA8_SRGB` or `FORMAT_R8`.
+  const format: integer
+  -- Lent by another owner of the context (a CUI Image): never deleted or written here.
+  local const borrowed: boolean
+  -- OPACITY_*: once a Target made it plain or opaque, every Target of it must agree.
+  local opacity: integer
+  -- Every texel's alpha is 1 (an opaque allocation that was cleared once).
+  local alpha_ready: boolean
+  local closed: boolean
+end
+
+-- One section that clears texture `tex` to `color` through a scratch framebuffer.
+local function Device:clear_texture(staged: {Resource}, tex: Handle, r: float, g: float, b: float, a: float,
+                                    op: string)
+  const fbo = self:make(staged, KIND_FRAMEBUFFER, be_create(self.be, KIND_FRAMEBUFFER), op)
+  const status = be_texture_clear(self.be, fbo.handle, tex, r, g, b, a)
+  self:check_epoch(op)
+  staged[#staged] = nil
+  be_delete(self.be, KIND_FRAMEBUFFER, fbo.handle)
+  if status ~= 0 then fail("gpu.framebuffer", strings.format("%s: framebuffer incomplete (0x%04X)", op, status)) end
+end
+
+--- A texture. Without `pixels` it starts as transparent black (zero) on every backend.
+-- @param pixels `width * height` texels of 4 bytes (`FORMAT_RGBA8`, `FORMAT_RGBA8_SRGB`) or 1
+--   byte (`FORMAT_R8`), rows from v = 0.
+-- @param format Default `FORMAT_RGBA8`.
+function Device:create_texture(width: integer, height: integer, pixels: string?, format: integer?): Texture
+  const fmt = format or FORMAT_RGBA8
+  if fmt < FORMAT_RGBA8 or fmt > FORMAT_R8 then fail("gpu.range", "create_texture: unknown format") end
+  const side = self.caps.max_texture_size
+  if width < 1 or height < 1 or width > side or height > side then
+    fail("gpu.range", "create_texture: sides are 1 .. " .. side)
+  end
+  if pixels ~= nil and #pixels ~= width * height * bytes_per_pixel(fmt) then
+    fail("gpu.range", "create_texture: pixels must hold width * height texels of this format")
+  end
+  const ticket = self:enter("create_texture")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then self:rollback(staged) end
+  self:drain_errors()
+  const res = self:make(staged, KIND_TEXTURE, be_create(self.be, KIND_TEXTURE), "create_texture")
+  be_texture_storage(self.be, res.handle, fmt, width, height, pixels)
+  if pixels == nil then self:clear_texture(staged, res.handle, 0.0, 0.0, 0.0, 0.0, "create_texture") end
+  self:commit(staged, "create_texture")
+  committed = true
+  return Texture { dev = self, res = res, handle = res.handle, width = width, height = height, format = fmt,
+                   borrowed = false, opacity = OPACITY_UNASSIGNED, alpha_ready = false, closed = false }
+end
+
+-- A texture another owner of the context made and lends (a CUI Image, for `gpu.cui`): an
+-- opaque RGBA8 allocation, cleared to (0, 0, 0, 1) here once, never written with
+-- `Texture:write` and never deleted by `gpu`. One wrapper per loan: closing it ends the loan
+-- and makes every Target of it unusable.
+local function borrow_texture(dev: Device, handle: Handle, width: integer, height: integer): Texture
+  const side = dev.caps.max_texture_size
+  if width < 1 or height < 1 or width > side or height > side then
+    fail("gpu.range", "borrow_texture: sides are 1 .. " .. side)
+  end
+  const ticket = dev:enter("borrow_texture")
+  defer dev.owner:gl_release(ticket)
+  dev:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then dev:rollback(staged) end
+  dev:drain_errors()
+  dev:clear_texture(staged, handle, 0.0, 0.0, 0.0, 1.0, "borrow_texture")
+  dev:commit(staged, "borrow_texture")
+  committed = true
+  return Texture { dev = dev, res = nil, handle = handle, width = width, height = height, format = FORMAT_RGBA8,
+                   borrowed = true, opacity = OPACITY_OPAQUE, alpha_ready = true, closed = false }
+end
+
+--- Replaces a `width` x `height` rectangle at (`x`, `y`) with `pixels` (rows from v = `y`).
+-- Not inside a pass. Raises `gpu.borrowed` on a lent texture and `gpu.opaque` on an opaque
+-- allocation (whose alpha must stay 1).
+function Texture:write(x: integer, y: integer, width: integer, height: integer, pixels: string)
+  if self.closed then fail("gpu.closed", "Texture:write: texture used after close") end
+  if self.borrowed then fail("gpu.borrowed", "Texture:write: the texture is lent by another owner") end
+  if self.opacity == OPACITY_OPAQUE then fail("gpu.opaque", "Texture:write: the texture is an opaque target") end
+  if x < 0 or y < 0 or width < 1 or height < 1 or width > self.width - x or height > self.height - y then
+    fail("gpu.range", "Texture:write: the rectangle is outside the texture")
+  end
+  if #pixels ~= width * height * bytes_per_pixel(self.format) then
+    fail("gpu.range", "Texture:write: pixels must hold width * height texels of the texture's format")
+  end
+  const dev = self.dev
+  const ticket = dev:enter("Texture:write")
+  defer dev.owner:gl_release(ticket)
+  dev:flush()
+  dev:drain_errors()
+  be_texture_write(dev.be, self.handle, self.format, x, y, width, height, pixels)
+  dev:check_errors("Texture:write")
+  dev:check_epoch("Texture:write")
+end
+
+--- Whether `close` ran (or the device was closed).
+function Texture:is_closed(): boolean
+  return self.closed or self.dev.closed
+end
+
+--- Idempotent; never raises. Every Target of the texture becomes unusable.
+function Texture:close()
+  if self.closed then return end
+  self.closed = true
+  self.dev:forget_object()
+  const res? = self.res
+  if res ~= nil then self.dev:discard(res) end
+end
+
+--- How a texture is sampled; separate from the texture, so one texture can be read both ways.
+record Sampler
+  local const dev: Device
+  local const res: Resource
+  --- `FILTER_NEAREST` or `FILTER_LINEAR`.
+  const filter: integer
+  --- `WRAP_*` along u.
+  const wrap_u: integer
+  --- `WRAP_*` along v.
+  const wrap_v: integer
+  local closed: boolean
+end
+
+--- A sampler (defaults: `FILTER_LINEAR`, `WRAP_CLAMP`, `WRAP_CLAMP`).
+function Device:create_sampler(filter: integer?, wrap_u: integer?, wrap_v: integer?): Sampler
+  const f = filter or FILTER_LINEAR
+  const u = wrap_u or WRAP_CLAMP
+  const v = wrap_v or WRAP_CLAMP
+  if f < FILTER_NEAREST or f > FILTER_LINEAR then fail("gpu.range", "create_sampler: unknown filter") end
+  if u < WRAP_CLAMP or u > WRAP_MIRROR or v < WRAP_CLAMP or v > WRAP_MIRROR then
+    fail("gpu.range", "create_sampler: unknown wrap mode")
+  end
+  const ticket = self:enter("create_sampler")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  const staged: {Resource} = {}
+  local committed = false
+  defer if not committed then self:rollback(staged) end
+  self:drain_errors()
+  const res = self:make(staged, KIND_SAMPLER, be_create(self.be, KIND_SAMPLER), "create_sampler")
+  be_sampler_params(self.be, res.handle, f, u, v)
+  self:commit(staged, "create_sampler")
+  committed = true
+  return Sampler { dev = self, res = res, filter = f, wrap_u = u, wrap_v = v, closed = false }
+end
+
+--- Whether `close` ran (or the device was closed).
+function Sampler:is_closed(): boolean
+  return self.closed or self.dev.closed
+end
+
+--- Idempotent; never raises.
+function Sampler:close()
+  if self.closed then return end
+  self.closed = true
+  self.dev:forget_object()
+  self.dev:discard(self.res)
+end

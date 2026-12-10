@@ -1,0 +1,339 @@
+-- gpu validity (design §5.3, B5): every rule violation raises before any GL call for it, and
+-- the context stays usable afterwards.
+local egl = import "egl_host"
+local gpu = import "gpu"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+-- The calls `action` makes.
+local function gl_calls(action: function()): integer
+  const before = egl.calls()
+  action()
+  return egl.calls() - before
+end
+
+-- Raises `op` and makes no GL call.
+local function rejects(op: string, action: function(), what: string)
+  const before = egl.calls()
+  s.expect(op, action, what)
+  test.assert(egl.calls() == before, what .. ": GL calls were made before the check")
+end
+
+local const POS_VS: string = [[
+in vec2 pos;
+void main() { gl_Position = vec4(pos, 0.0, 1.0); }
+]]
+
+local record Kit
+  const dev: gpu.Device
+  const pipeline: gpu.Pipeline
+  const vertices: gpu.Buffer
+  const target: gpu.Target
+end
+
+-- A pipeline reading 2D positions and the Paint block; 3 vertices; a plain 4x4 target.
+local function kit(dev: gpu.Device): Kit
+  const shader = dev:create_shader(POS_VS, s.PAINT_FS)
+  defer shader:close()
+  const layout = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2) })
+  const pipeline = dev:create_pipeline { shader = shader, vertices = layout, uniform_blocks = { s.PAINT } }
+  const vertices = dev:create_buffer(gpu.BUFFER_VERTEX, 24)
+  vertices:write(0, strings.pack("<ffffff", -1.0, -1.0, 3.0, -1.0, -1.0, 3.0))
+  return Kit { dev = dev, pipeline = pipeline, vertices = vertices, target = s.plain_target(dev, 4, 4) }
+end
+
+-- The context still draws, and an owned channel reports no GL error.
+local function still_usable(k: Kit, color: gpu.Buffer)
+  k.dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(k.vertices)
+    p:set_uniforms(0, color)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(k.dev:read_pixels(k.target), 4, 1, 1, 0, 0, 255, 255, "the context still draws")
+  test.assert(k.dev:take_error() == 0, "a GL error is pending")
+end
+
+-- R-1, R-2: one pass per context; nothing else of the device inside a pass.
+function test_exclusive_sections(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const other = gpu.open_gl(egl.loader(), owner)
+  dev:pass(k.target, function (p)
+    rejects("gpu.busy", function () dev:pass(k.target, function (_) end) end, "pass in a pass")
+    rejects("gpu.busy", function () other:pass(other:create_target(other:create_texture(2, 2)), function (_) end) end,
+            "another device's factory in a pass")
+    rejects("gpu.busy", function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end, "factory in a pass")
+    rejects("gpu.busy", function () dev:create_texture(2, 2) end, "texture in a pass")
+    rejects("gpu.busy", function () dev:create_sampler() end, "sampler in a pass")
+    rejects("gpu.busy", function () dev:create_shader(POS_VS, s.PAINT_FS) end, "shader in a pass")
+    rejects("gpu.busy", function () k.vertices:write(0, strings.rep("x", 8)) end, "write in a pass")
+    rejects("gpu.busy", function () dev:read_pixels(k.target) end, "readback in a pass")
+    rejects("gpu.busy", function () dev:take_error() end, "take_error in a pass")
+    rejects("gpu.busy", function () owner:gl_acquire("test") end, "owner acquire in a pass")
+    p:set_pipeline(k.pipeline)
+  end)
+  -- The owner was released: another device works now.
+  const t = other:create_target(other:create_texture(2, 2))
+  other:pass(t, function (_) end, gpu.rgba(1.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(other:read_pixels(t), 2, 0, 0, 255, 0, 0, 255, "a second device on the same owner")
+  still_usable(k, blue)
+end
+
+-- R-3, R-6: feedback, foreign objects, roles, closed objects.
+function test_objects_belong(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const other = gpu.open_gl(egl.loader(), owner)
+  const foreign_buffer = other:create_buffer(gpu.BUFFER_VERTEX, 24)
+  const foreign_texture = other:create_texture(2, 2)
+  const sampler = dev:create_sampler()
+  const index = dev:create_buffer(gpu.BUFFER_INDEX, 12)
+  const shader = dev:create_shader(s.FULLSCREEN_VS, [[
+uniform sampler2D image;
+in vec2 v_uv;
+out vec4 o;
+void main() { o = texture(image, v_uv); }
+]])
+  const textured = dev:create_pipeline { shader = shader, samplers = { "image" } }
+  rejects("gpu.device", function () dev:create_target(foreign_texture) end, "foreign texture target")
+  rejects("gpu.device", function () other:create_pipeline { shader = shader } end, "foreign shader")
+  dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    rejects("gpu.device", function () p:set_vertices(foreign_buffer) end, "foreign buffer")
+    rejects("gpu.kind", function () p:set_vertices(index) end, "index buffer as vertices")
+    rejects("gpu.kind", function () p:set_indices(k.vertices) end, "vertex buffer as indices")
+    rejects("gpu.kind", function () p:set_uniforms(0, k.vertices) end, "vertex buffer as uniforms")
+    rejects("gpu.range", function () p:set_uniforms(1, blue) end, "undeclared uniform slot")
+    rejects("gpu.range", function () p:set_texture(0, k.target.color, sampler) end, "the pipeline has no sampler")
+    p:set_pipeline(textured)
+    rejects("gpu.feedback", function () p:set_texture(0, k.target.color, sampler) end, "own target as texture")
+    rejects("gpu.device", function () p:set_texture(0, foreign_texture, sampler) end, "foreign texture")
+  end)
+  sampler:close()
+  const own = dev:create_texture(2, 2)
+  s.expect("gpu.closed", function () dev:pass(k.target, function (p)
+    p:set_pipeline(textured)
+    p:set_texture(0, own, sampler)
+  end) end, "closed sampler")
+  rejects("gpu.kind", function () index:write(0, "abcd") end, "index buffer takes only write_indices")
+  rejects("gpu.kind", function () k.vertices:write_indices(0, gpu.indices(1)) end, "write_indices on vertices")
+  still_usable(k, blue)
+end
+
+-- R-7: set_pipeline unbinds everything; a draw needs every binding the pipeline declares.
+function test_bindings_complete(_: test.Context)
+  local _, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  dev:pass(k.target, function (p)
+    rejects("gpu.unbound", function () p:draw(0, 3) end, "draw before set_pipeline")
+    rejects("gpu.unbound", function () p:set_vertices(k.vertices) end, "set_vertices before set_pipeline")
+    p:set_pipeline(k.pipeline)
+    rejects("gpu.unbound", function () p:draw(0, 3) end, "no vertices")
+    p:set_vertices(k.vertices)
+    rejects("gpu.unbound", function () p:draw(0, 3) end, "no uniform block")
+    rejects("gpu.unbound", function () p:set_instances(k.vertices) end, "no instance layout")
+    p:set_uniforms(0, blue)
+    p:draw(0, 3)
+    p:set_pipeline(k.pipeline)
+    rejects("gpu.unbound", function () p:draw(0, 3) end, "set_pipeline unbinds the vertices")
+    p:set_vertices(k.vertices)
+    rejects("gpu.unbound", function () p:draw(0, 3) end, "set_pipeline unbinds the uniforms")
+    p:set_uniforms(0, blue)
+    rejects("gpu.unbound", function () p:draw_indexed(0, 3) end, "no indices")
+  end)
+  still_usable(k, blue)
+end
+
+-- R-8, R-9: overflow-safe ranges; zero counts draw nothing and make no GL call.
+function test_ranges_and_zero_counts(_: test.Context)
+  local _, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const index = dev:create_buffer(gpu.BUFFER_INDEX, 12)
+  const vid = s.paint_pipeline(dev)
+  dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(k.vertices)
+    p:set_uniforms(0, blue)
+    p:set_indices(index)
+    rejects("gpu.range", function () p:draw(1, 3) end, "past the vertex buffer")
+    rejects("gpu.range", function () p:draw(0x7FFFFFFF, 1) end, "huge first")
+    rejects("gpu.range", function () p:draw(1, 0x7FFFFFFF) end, "first + count past 2^31")
+    rejects("gpu.range", function () p:draw(-1, 3) end, "negative first")
+    rejects("gpu.range", function () p:draw(0, -3) end, "negative count")
+    rejects("gpu.range", function () p:draw(0, 3, -1) end, "negative instances")
+    rejects("gpu.range", function () p:draw(0, 3, 0x80000000) end, "instances past 2^31")
+    rejects("gpu.range", function () p:draw_indexed(1, 3) end, "past the index buffer")
+    rejects("gpu.range", function () p:draw_indexed(0, 4) end, "count past the index buffer")
+    rejects("gpu.range", function () p:set_vertices(k.vertices, 2) end, "unaligned vertex offset")
+    rejects("gpu.range", function () p:set_vertices(k.vertices, 28) end, "offset past the buffer")
+    test.assert(gl_calls(function () p:draw(0, 0) end) == 0, "count 0 makes no GL call")
+    test.assert(gl_calls(function () p:draw(0, 3, 0) end) == 0, "instances 0 makes no GL call")
+    test.assert(gl_calls(function () p:draw_indexed(0, 0) end) == 0, "indexed count 0 makes no GL call")
+    test.assert(gl_calls(function () p:draw_indexed(0, 3, 0) end) == 0, "indexed instances 0 makes no GL call")
+    -- An offset that leaves fewer vertices.
+    p:set_vertices(k.vertices, 8)
+    rejects("gpu.range", function () p:draw(0, 3) end, "vertex offset reduces the capacity")
+    p:draw(0, 2)
+    -- gl_VertexID-only draws are bounded too.
+    p:set_pipeline(vid)
+    p:set_uniforms(0, blue)
+    rejects("gpu.range", function () p:draw(0, 0x80000000) end, "attribute-less count past 2^31")
+    rejects("gpu.range", function () p:draw(0x7FFFFFFF, 2) end, "attribute-less first + count past 2^31")
+    p:draw(0, 3)
+  end)
+  still_usable(k, blue)
+end
+
+-- R-10, B5: index buffers start zeroed; the largest index written bounds draw_indexed; it is
+-- recorded only after a committed write.
+function test_index_buffers(_: test.Context)
+  local _, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const fills = egl.count("glBufferSubData")
+  const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, 1024)
+  test.assert(egl.count("glBufferSubData") == fills, "vertex buffers are not filled at creation")
+  const index = dev:create_buffer(gpu.BUFFER_INDEX, 300000)
+  test.assert(egl.count("glBufferSubData") - fills >= 5, "index buffers are zero-filled at creation (in blocks)")
+  vbuf:close()
+  index:close()
+  const small = dev:create_buffer(gpu.BUFFER_INDEX, 24)
+  const one = dev:create_buffer(gpu.BUFFER_VERTEX, 8)
+  one:write(0, strings.pack("<ff", 0.0, 0.0))
+  -- Never written: all indices are 0, valid for a one-vertex buffer.
+  dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(one)
+    p:set_uniforms(0, blue)
+    p:set_indices(small)
+    p:draw_indexed(0, 6)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(dev:read_pixels(k.target), 4, 1, 1, 0, 0, 0, 255, "degenerate zero indices draw nothing")
+  -- A partial write at an offset raises the bound to its largest index.
+  const idx = gpu.indices(3)
+  idx:set3(0, 0, 1, 2)
+  small:write_indices(12, idx)
+  dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(one)
+    p:set_uniforms(0, blue)
+    p:set_indices(small)
+    rejects("gpu.range", function () p:draw_indexed(0, 6) end, "index 2 with one vertex")
+    p:set_vertices(k.vertices)
+    p:draw_indexed(0, 6)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(dev:read_pixels(k.target), 4, 1, 1, 0, 0, 255, 255, "indices 0, 1, 2 at offset 12 draw")
+  -- A write that fails (injected GL error on the owned channel) does not raise the bound.
+  const big = gpu.indices(1)
+  big:set(0, 1000)
+  egl.inject_fail("glBufferSubData", egl.OUT_OF_MEMORY)
+  s.expect("gpu.gl_error", function () small:write_indices(0, big) end, "failed index write")
+  dev:pass(k.target, function (p)
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(k.vertices)
+    p:set_uniforms(0, blue)
+    p:set_indices(small)
+    p:draw_indexed(0, 6)
+  end)
+  -- R-11, R-12
+  rejects("gpu.range", function () small:write_indices(2, idx) end, "unaligned index offset")
+  rejects("gpu.range", function () small:write_indices(16, idx) end, "past the index buffer")
+  rejects("gpu.range", function () small:write_indices(0, idx, 2, 2) end, "past the data")
+  s.expect("gpu.range", function () idx:set(3, 1) end, "Indices:set past the end")
+  s.expect("gpu.range", function () idx:set(0, -1) end, "negative index value")
+  s.expect("gpu.range", function () idx:set(0, 0x100000000) end, "index value past 32 bits")
+  still_usable(k, blue)
+end
+
+-- R-11, R-12: aligned writes, bounded staging.
+function test_writes_and_staging(_: test.Context)
+  local _, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  rejects("gpu.range", function () k.vertices:write(2, "abcd") end, "unaligned offset")
+  rejects("gpu.range", function () k.vertices:write(0, "abc") end, "unaligned size")
+  rejects("gpu.range", function () k.vertices:write(24, "abcd") end, "past the end")
+  rejects("gpu.range", function () k.vertices:write(-4, "abcd") end, "negative offset")
+  const f = gpu.floats(4)
+  rejects("gpu.range", function () k.vertices:write_floats(16, f) end, "floats past the end")
+  rejects("gpu.range", function () k.vertices:write_floats(0, f, 3, 2) end, "floats past the data")
+  rejects("gpu.range", function () k.vertices:write_floats(0, f, -1) end, "negative first")
+  k.vertices:write_floats(16, f, 2, 2)
+  k.vertices:write(0, strings.pack("<ffffff", -1.0, -1.0, 3.0, -1.0, -1.0, 3.0))
+  s.expect("gpu.range", function () f:set(4, 1.0) end, "Floats:set past the end")
+  s.expect("gpu.range", function () f:set4(1, 1.0, 1.0, 1.0, 1.0) end, "Floats:set4 past the end")
+  s.expect("gpu.range", function () f:set(-1, 1.0) end, "Floats:set before the start")
+  s.expect("gpu.range", function () f:set_mat4(0, { 1.0 }) end, "set_mat4 needs 16 floats")
+  s.expect("gpu.range", function () gpu.floats(0) end, "zero floats")
+  s.expect("gpu.range", function () dev:create_buffer(gpu.BUFFER_VERTEX, 6) end, "buffer size not a multiple of 4")
+  s.expect("gpu.range", function () dev:create_buffer(gpu.BUFFER_VERTEX, 0) end, "empty buffer")
+  s.expect("gpu.kind", function () dev:create_buffer(9, 16) end, "unknown buffer kind")
+  s.expect("gpu.range", function () dev:create_texture(0, 4) end, "zero-width texture")
+  s.expect("gpu.range", function () dev:create_texture(20000, 4) end, "texture past the limit")
+  const tex = dev:create_texture(4, 4)
+  s.expect("gpu.range", function () tex:write(3, 3, 2, 2, s.texels(4, 0, 0, 0, 0)) end, "write past the texture")
+  s.expect("gpu.range", function () tex:write(0, 0, 2, 2, s.texels(3, 0, 0, 0, 0)) end, "write size")
+  s.expect("gpu.range", function () dev:create_sampler(7) end, "unknown filter")
+  still_usable(k, blue)
+end
+
+-- B5: everything a draw reads is checked alive right before it; closes inside a pass wait.
+function test_liveness_and_deferred_close(_: test.Context)
+  local _, dev = s.fresh(true)
+  const k = kit(dev)
+  const blue = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const doomed_uniforms = s.paint(dev, 0.0, 0.0, 1.0, 1.0)
+  const doomed_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, 24)
+  doomed_vertices:write(0, strings.pack("<ffffff", -1.0, -1.0, 3.0, -1.0, -1.0, 3.0))
+  const shader = dev:create_shader(POS_VS, s.PAINT_FS)
+  const doomed_pipeline = dev:create_pipeline { shader = shader, uniform_blocks = { s.PAINT },
+                                                vertices = gpu.vertex_layout({ gpu.attr("pos", gpu.ATTR_FLOAT2) }) }
+  const objects = dev:live_objects()
+  const deletes = egl.deleted()
+  dev:pass(k.target, function (p)
+    p:set_pipeline(doomed_pipeline)
+    p:set_vertices(doomed_vertices)
+    p:set_uniforms(0, doomed_uniforms)
+    p:draw(0, 3)
+    doomed_uniforms:close()
+    test.assert(egl.deleted() == deletes, "a close inside a pass waits for its end")
+    rejects("gpu.closed", function () p:draw(0, 3) end, "uniform buffer closed after binding")
+    p:set_uniforms(0, blue)
+    doomed_vertices:close()
+    rejects("gpu.closed", function () p:draw(0, 3) end, "vertex buffer closed after binding")
+    p:set_vertices(k.vertices)
+    doomed_pipeline:close()
+    rejects("gpu.closed", function () p:draw(0, 3) end, "pipeline closed after binding")
+    rejects("gpu.closed", function () p:set_pipeline(doomed_pipeline) end, "closed pipeline")
+    p:set_pipeline(k.pipeline)
+    p:set_vertices(k.vertices)
+    p:set_uniforms(0, blue)
+    p:draw(0, 3)
+    k.target:close()
+    rejects("gpu.closed", function () p:draw(0, 3) end, "target closed inside its pass")
+  end)
+  test.assert(egl.deleted() - deletes == 5, "the deferred deletes ran at the pass end (2 buffers, program, vertex array, framebuffer)")
+  test.assert(dev:live_objects() == objects - 4, "live objects")
+  rejects("gpu.closed", function () dev:pass(k.target, function (_) end) end, "closed target")
+  rejects("gpu.closed", function () doomed_vertices:write(0, "abcd") end, "closed buffer")
+  -- Closing twice is harmless.
+  doomed_vertices:close()
+  k.target:close()
+  test.assert(dev:live_objects() == objects - 4, "idempotent closes")
+  -- A pass leaked out of its body is over.
+  local leaked: gpu.Pass? = nil
+  const t = s.plain_target(dev, 2, 2)
+  dev:pass(t, function (p) leaked = p end)
+  const p? = leaked
+  if p ~= nil then
+    rejects("gpu.closed", function () p:set_pipeline(k.pipeline) end, "pass used after its body")
+    rejects("gpu.closed", function () p:draw(0, 3) end, "draw after its body")
+  end
+  test.assert(dev:take_error() == 0, "a GL error is pending")
+end

@@ -1,0 +1,176 @@
+-- Contributor of `gpu` (native): pass-time GL state (B_gpu_enter, draws, B_gpu_exit).
+
+local function flag(b: boolean): integer
+  if b then return 1 end
+  return 0
+end
+
+-- The capabilities B keeps off; a pass turns every one of them off before it draws.
+local function disable_all(gl: foreign *gpu_gl)
+  gl.Disable(GL_SCISSOR_TEST)
+  gl.Disable(GL_BLEND)
+  gl.Disable(GL_DEPTH_TEST)
+  gl.Disable(GL_CULL_FACE)
+  gl.Disable(GL_STENCIL_TEST)
+  gl.Disable(GL_RASTERIZER_DISCARD)
+  gl.Disable(GL_SAMPLE_COVERAGE)
+  gl.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE)
+  gl.Disable(GL_POLYGON_OFFSET_FILL)
+end
+
+local function be_pass_begin(be: Backend, fbo: Handle?, w: integer, hgt: integer, opaque: boolean, clear: Color?,
+                             clear_depth: boolean, clear_stencil: integer?)
+  const gl = be.gl
+  if fbo ~= nil then gl.BindFramebuffer(GL_FRAMEBUFFER, fbo) end
+  gl.Viewport(0, 0, w, hgt)
+  disable_all(gl)
+  if be.es then gl.DepthRangef(0.0, 1.0) else gl.DepthRange(0.0, 1.0) end
+  gl.ColorMask(1, 1, 1, flag(not opaque))
+  gl.DepthMask(1)
+  gl.StencilMask(0xFF)
+  local mask = 0
+  if clear ~= nil then
+    gl.ClearColor(clear.r, clear.g, clear.b, clear.a)
+    mask = mask | GL_COLOR_BUFFER_BIT
+  end
+  if clear_depth then
+    if be.es then gl.ClearDepthf(1.0) else gl.ClearDepth(1.0) end
+    mask = mask | GL_DEPTH_BUFFER_BIT
+  end
+  if clear_stencil ~= nil then
+    gl.ClearStencil(clear_stencil)
+    mask = mask | GL_STENCIL_BUFFER_BIT
+  end
+  if mask ~= 0 then gl.Clear(mask) end
+end
+
+local function be_set_pipeline(be: Backend, p: Pipeline, opaque: boolean, stencil_ref: integer)
+  const gl = be.gl
+  gl.UseProgram(p.program.handle)
+  gl.BindVertexArray(p.vao.handle)
+  const b = p.blend
+  if b.enabled then
+    gl.Enable(GL_BLEND)
+    gl.BlendEquationSeparate(GL_EQUATIONS[b.equation], GL_EQUATIONS[b.equation])
+    gl.BlendFuncSeparate(GL_FACTORS[b.src_color], GL_FACTORS[b.dst_color], GL_FACTORS[b.src_alpha],
+                         GL_FACTORS[b.dst_alpha])
+  else
+    gl.Disable(GL_BLEND)
+  end
+  if p.depth_test then
+    gl.Enable(GL_DEPTH_TEST)
+    gl.DepthFunc(GL_COMPARES[p.depth_compare])
+  else
+    gl.Disable(GL_DEPTH_TEST)
+  end
+  gl.DepthMask(flag(p.depth_write))
+  if p.cull == CULL_NONE then
+    gl.Disable(GL_CULL_FACE)
+  else
+    gl.Enable(GL_CULL_FACE)
+    gl.FrontFace(GL_CCW)
+    if p.cull == CULL_FRONT then gl.CullFace(GL_FRONT) else gl.CullFace(GL_BACK) end
+  end
+  const s? = p.stencil
+  if s ~= nil then
+    gl.Enable(GL_STENCIL_TEST)
+    gl.StencilFunc(GL_COMPARES[s.compare], stencil_ref, s.read_mask)
+    gl.StencilOp(GL_STENCIL_OPS[s.fail_op], GL_STENCIL_OPS[s.depth_fail_op], GL_STENCIL_OPS[s.pass_op])
+    gl.StencilMask(s.write_mask)
+  else
+    gl.Disable(GL_STENCIL_TEST)
+    gl.StencilMask(0xFF)
+  end
+  if p.color_write then gl.ColorMask(1, 1, 1, flag(not opaque)) else gl.ColorMask(0, 0, 0, 0) end
+end
+
+local function be_set_vertices(be: Backend, buffer: Handle, layout: VertexLayout, first_location: integer,
+                               offset: integer, divisor: integer)
+  const gl = be.gl
+  const attrs = layout.attributes
+  gl.BindBuffer(GL_ARRAY_BUFFER, buffer)
+  for i = 1, #attrs do
+    const a = attrs[i]
+    const location = first_location + i - 1
+    gl.EnableVertexAttribArray(location)
+    if a.format == ATTR_UBYTE4_NORM then
+      ffi.gpu_gl_attrib(gl, location, 4, GL_UNSIGNED_BYTE, 1, layout.stride, offset + a.offset)
+    else
+      ffi.gpu_gl_attrib(gl, location, a.format, GL_FLOAT, 0, layout.stride, offset + a.offset)
+    end
+    gl.VertexAttribDivisor(location, divisor)
+  end
+  gl.BindBuffer(GL_ARRAY_BUFFER, 0)
+end
+
+local function be_set_indices(be: Backend, buffer: Handle)
+  be.gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer)
+end
+
+local function be_set_uniforms(be: Backend, slot: integer, buffer: Handle, offset: integer, size: integer,
+                               whole: boolean)
+  if whole then
+    be.gl.BindBufferBase(GL_UNIFORM_BUFFER, slot, buffer)
+  else
+    be.gl.BindBufferRange(GL_UNIFORM_BUFFER, slot, buffer, offset, size)
+  end
+end
+
+local function be_set_texture(be: Backend, unit: integer, texture: Handle, sampler: Handle)
+  const gl = be.gl
+  gl.ActiveTexture(GL_TEXTURE0 + unit)
+  gl.BindTexture(GL_TEXTURE_2D, texture)
+  gl.BindSampler(unit, sampler)
+  gl.ActiveTexture(GL_TEXTURE0)
+end
+
+local function be_set_viewport(be: Backend, x: integer, y: integer, w: integer, hgt: integer)
+  be.gl.Viewport(x, y, w, hgt)
+end
+
+local function be_set_scissor(be: Backend, x: integer, y: integer, w: integer, hgt: integer)
+  const gl = be.gl
+  if w == 0 or hgt == 0 then
+    gl.Disable(GL_SCISSOR_TEST)
+  else
+    gl.Enable(GL_SCISSOR_TEST)
+    gl.Scissor(x, y, w, hgt)
+  end
+end
+
+local function be_set_stencil_reference(be: Backend, s: Stencil, ref: integer)
+  be.gl.StencilFunc(GL_COMPARES[s.compare], ref, s.read_mask)
+end
+
+local function be_draw(be: Backend, topology: integer, first: integer, count: integer, instances: integer)
+  ffi.gpu_gl_draw_arrays(be.gl, GL_MODES[topology], first, count, instances)
+end
+
+local function be_draw_indexed(be: Backend, topology: integer, first: integer, count: integer, instances: integer)
+  ffi.gpu_gl_draw_elements(be.gl, GL_MODES[topology], count, first * 4, instances)
+end
+
+-- B_gpu_exit: everything a pass may have changed, back to the baseline.
+local function be_pass_end(be: Backend, units: integer, slots: integer, screen: boolean)
+  const gl = be.gl
+  for unit = units - 1, 0, -1 do
+    gl.ActiveTexture(GL_TEXTURE0 + unit)
+    gl.BindTexture(GL_TEXTURE_2D, 0)
+    gl.BindSampler(unit, 0)
+  end
+  gl.ActiveTexture(GL_TEXTURE0)
+  for slot = 0, slots - 1 do gl.BindBufferBase(GL_UNIFORM_BUFFER, slot, 0) end
+  gl.BindVertexArray(0)
+  -- ES (and WebGL2) has a default vertex array whose index binding is B's; desktop core has none.
+  if be.es then gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0) end
+  gl.UseProgram(0)
+  gl.BindBuffer(GL_ARRAY_BUFFER, 0)
+  gl.BindBuffer(GL_UNIFORM_BUFFER, 0)
+  unpack_reset(gl)
+  pack_reset(gl)
+  disable_all(gl)
+  gl.ColorMask(1, 1, 1, 1)
+  gl.DepthMask(1)
+  gl.StencilMask(0xFF)
+  if not screen then gl.BindFramebuffer(GL_FRAMEBUFFER, 0) end
+end

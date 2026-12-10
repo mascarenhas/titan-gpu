@@ -1,0 +1,142 @@
+--- Shared fixtures of the gpu conformance suites: a fresh EGL context per test, its owner and
+-- device, expected-error checks, pixel access and a few standard shaders.
+local egl = import "egl_host"
+local gpu = import "gpu"
+local strings = import "string"
+local test = import "test"
+
+local current: gpu.HostContext? = nil
+
+--- Width and height of every context's pbuffer.
+const SIZE: integer = 64
+
+--- Retires the owner of the current context (if any), as a host must before the context goes.
+function retire_current()
+  const owner? = current
+  if owner ~= nil then owner:retire() end
+  current = nil
+end
+
+--- A new context (the previous one retired, then destroyed), its owner and a device on it.
+function fresh(owns_errors: boolean?): (gpu.HostContext, gpu.Device)
+  retire_current()
+  egl.open(SIZE, SIZE)
+  const owner = gpu.host_context(owns_errors)
+  current = owner
+  const dev = gpu.open_gl(egl.loader(), owner)
+  test.assert(dev.es == egl.es(), "the device's dialect differs from the context's")
+  test.assert(dev:is_live(), "a new device is not live")
+  return owner, dev
+end
+
+--- The `gpu.Error` operation `action` raises ("<none>" when it returns; the text of anything
+-- else).
+function error_of(action: function()): string
+  local got = "<none>"
+  do
+    action()
+  catch
+    if error is gpu.Error then
+      got = (error as gpu.Error).operation
+    elseif error is string then
+      got = "string: " .. (error as string)
+    else
+      got = "a non-gpu error"
+    end
+  end
+  return got
+end
+
+--- Asserts that `action` raises the `gpu.Error` named `op`.
+function expect(op: string, action: function(), what: string?)
+  const got = error_of(action)
+  test.assert(got == op, (what or "operation") .. ": expected " .. op .. ", got " .. got)
+end
+
+--- The full message of the `gpu.Error` `action` raises ("" when none).
+function message_of(action: function()): string
+  local got = ""
+  do
+    action()
+  catch
+    if error is gpu.Error then got = (error as gpu.Error).message end
+  end
+  return got
+end
+
+--- Pixel (x, y from the top) of `width`-wide RGBA bytes read with `read_pixels`.
+function pixel(rgba: string, width: integer, x: integer, y: integer): (integer, integer, integer, integer)
+  const at = (y * width + x) * 4 + 1
+  const r, g, b, a = strings.byte(rgba, at, at + 3)
+  return r, g, b, a
+end
+
+--- Whether `got` is within `tolerance` of `want`.
+function near(got: integer, want: integer, tolerance: integer?): boolean
+  local d = got - want
+  if d < 0 then d = -d end
+  return d <= (tolerance or 2)
+end
+
+--- Asserts pixel (x, y from the top) is (r, g, b, a) within `tolerance` (default 2).
+function expect_pixel(rgba: string, width: integer, x: integer, y: integer, r: integer, g: integer, b: integer,
+                      a: integer, what: string, tolerance: integer?)
+  const pr, pg, pb, pa = pixel(rgba, width, x, y)
+  test.assert(near(pr, r, tolerance) and near(pg, g, tolerance) and near(pb, b, tolerance) and near(pa, a, tolerance),
+    strings.format("%s: pixel (%d, %d) is (%d, %d, %d, %d), expected (%d, %d, %d, %d)", what, x, y, pr, pg, pb, pa,
+                   r, g, b, a))
+end
+
+--- `count` texels of one RGBA color.
+function texels(count: integer, r: integer, g: integer, b: integer, a: integer): string
+  return strings.rep(strings.char(r, g, b, a), count)
+end
+
+--- A full-screen triangle from gl_VertexID alone (no attributes); `v_uv` covers [0, 1].
+const FULLSCREEN_VS: string = [[
+out vec2 v_uv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  v_uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+--- Outputs the color of uniform block `Paint` (16 bytes).
+const PAINT_FS: string = [[
+layout(std140) uniform Paint { vec4 color; };
+out vec4 o;
+void main() { o = color; }
+]]
+
+--- The `Paint` block.
+const PAINT: gpu.UniformBlock = gpu.UniformBlock { name = "Paint", byte_size = 16 }
+
+--- A pipeline drawing the full screen in the `Paint` color (3 vertices, no buffers).
+function paint_pipeline(dev: gpu.Device, blend: gpu.Blend?, stencil: gpu.Stencil?, color_write: boolean?): gpu.Pipeline
+  const shader = dev:create_shader(FULLSCREEN_VS, PAINT_FS)
+  defer shader:close()
+  return dev:create_pipeline { shader = shader, uniform_blocks = { PAINT }, blend = blend, stencil = stencil,
+                               color_write = color_write }
+end
+
+--- A uniform buffer holding one `Paint` color.
+function paint(dev: gpu.Device, r: float, g: float, b: float, a: float): gpu.Buffer
+  const buf = dev:create_buffer(gpu.BUFFER_UNIFORM, 16)
+  buf:write(0, strings.pack("<ffff", r, g, b, a))
+  return buf
+end
+
+--- A plain RGBA8 target of `width` x `height` (with depth + stencil when `depth`).
+function plain_target(dev: gpu.Device, width: integer, height: integer, depth: boolean?): gpu.Target
+  return dev:create_target(dev:create_texture(width, height), depth, false)
+end
+
+--- Fills `target` with `pipeline` (a full-screen triangle) reading `buf` as block 0.
+function fill(dev: gpu.Device, target: gpu.Target, pipeline: gpu.Pipeline, buf: gpu.Buffer, clear: gpu.Color?)
+  dev:pass(target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, buf)
+    p:draw(0, 3)
+  end, clear)
+end

@@ -1,0 +1,408 @@
+-- Contributor of `gpu` (native): the OpenGL 3.3 core / OpenGL ES 3.0 backend.
+--
+-- BACKEND CONTRACT. The shared files of `gpu` call only the declarations below; a backend for
+-- another target (`backend.browser.titan`, WebGL2) defines the same names with the same
+-- meaning, replacing `Handle` and `open_gl`. Every `be_*` function is called inside an
+-- exclusive section, in the device's live epoch, except `be_release` (CPU only, any time).
+-- Each one leaves the bindings it touched in the baseline (B_gpu_exit): what it binds it
+-- unbinds, and the pixel-store state it sets is the baseline's.
+--
+--   type Handle                       a GL object (native: integer name; browser: BrowserHandle)
+--   record Backend                    per-device state
+--   open_gl(loader, owner): Device    (browser: open_webgl2(gl, owner)) — public entry point:
+--                                     acquires the owner, builds the Backend, Limits and
+--                                     description, then returns new_device(...)
+--   be_create(be, kind): Handle?      one new object of a KIND_* (not KIND_SHADER); nil: none
+--   be_create_shader(be, stage): Handle?
+--   be_delete(be, kind, h)            deletes one object
+--   be_release(be, h)                 forgets one object of a dead context (no GL call)
+--   be_reset(be)                      rebinds framebuffer, renderbuffer, texture unit 0, copy
+--                                     buffer and program to 0 (after a failed factory)
+--   be_error(be): integer             one glGetError (owned error channel only)
+--   be_buffer_storage(be, kind, h, size, dynamic, zero)      allocates (zero: zero-filled)
+--   be_buffer_write(be, kind, h, offset, bytes)
+--   be_buffer_write_floats(be, kind, h, offset, data, first, count)
+--   be_buffer_write_indices(be, kind, h, offset, data, first, count)
+--   be_texture_storage(be, h, format, w, hgt, pixels?)        one level, filter/wrap defaults
+--   be_texture_write(be, h, format, x, y, w, hgt, pixels)
+--   be_texture_clear(be, fbo, tex, r, g, b, a): integer       0, or the incomplete status
+--   be_sampler_params(be, h, filter, wrap_u, wrap_v)
+--   be_shader_compile(be, h, source): string?                 nil, or the whole log
+--   be_program_link(be, program, vs, fs, names): string?      attribute i at location i - 1
+--   be_program_attributes(be, program): ({string}, {integer})            names, GL types
+--   be_program_blocks(be, program): ({string}, {integer})                names, data sizes
+--   be_program_uniforms(be, program): ({string}, {integer}, {integer}, {integer})
+--                                     names, GL types, array sizes, block index (-1: none)
+--   be_program_bind(be, program, block_indices, samplers)     block i -> slot i - 1,
+--                                     sampler i -> unit i - 1
+--   be_target_attach(be, fbo, color, depth_stencil?, w, hgt): integer   0, or the status
+--   be_target_clear(be, fbo, r, g, b, a)                      full-mask color clear
+--   be_read_pixels(be, fbo, w, hgt): string                   RGBA, rows top to bottom
+--   be_pass_begin(be, fbo?, w, hgt, opaque, clear?, clear_depth, clear_stencil?)
+--                                     B_gpu_enter (fbo nil: the host's bound framebuffer)
+--   be_set_pipeline(be, pipeline, opaque, stencil_ref)
+--   be_set_vertices(be, buffer, layout, first_location, offset, divisor)
+--   be_set_indices(be, buffer)
+--   be_set_uniforms(be, slot, buffer, offset, size, whole)
+--   be_set_texture(be, unit, texture, sampler)
+--   be_set_viewport(be, x, y, w, hgt)      be_set_scissor(be, x, y, w, hgt) (w or hgt 0: off)
+--   be_set_stencil_reference(be, stencil, ref)
+--   be_draw(be, topology, first, count, instances)
+--   be_draw_indexed(be, topology, first, count, instances)
+--   be_pass_end(be, units, slots, screen)  B_gpu_exit (screen: the host's framebuffer stays)
+foreign import "gpu/gl.h"
+
+local type Handle = integer
+
+local record Backend
+  const gl: owned *gpu_gl
+  const es: boolean
+end
+
+local function cstring(p: foreign const *char): string
+  return p as string
+end
+
+--- A device on the OpenGL context current on this thread (3.3 core, or ES 3.0 and later).
+-- @param loader Resolves entry points by name in that context (`SDL_GL_GetProcAddress`,
+--   `eglGetProcAddress`, CUI's): nothing is linked.
+-- @param owner The context's owner: it says whether its objects are alive and who may use it.
+function open_gl(loader: foreign function (const *char): *void, owner: ContextOwner): Device
+  const epoch, ticket = owner:gl_acquire("gpu.open_gl")
+  defer owner:gl_release(ticket)
+  const gl: owned *gpu_gl = foreign gpu_gl.new()
+  const missing = ffi.gpu_gl_load(gl, loader)
+  if missing ~= nil then fail("gpu.unsupported", "open_gl: the loader has no " .. cstring(missing)) end
+  const es_flag: integer = gl.es
+  const major: integer = gl.major
+  const minor: integer = gl.minor
+  const es = es_flag ~= 0
+  const version = cstring(ffi.gpu_gl_string(gl, GL_VERSION))
+  if (es and major < 3) or (not es and (major < 3 or (major == 3 and minor < 3))) then
+    fail("gpu.unsupported", "open_gl: needs OpenGL 3.3 core or OpenGL ES 3.0, the context is " .. version)
+  end
+  const texture_side: integer = ffi.gpu_gl_integer(gl, GL_MAX_TEXTURE_SIZE)
+  const renderbuffer_side: integer = ffi.gpu_gl_integer(gl, GL_MAX_RENDERBUFFER_SIZE)
+  local alignment: integer = ffi.gpu_gl_integer(gl, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+  if alignment < 1 then alignment = 256 end
+  const block_size: integer = ffi.gpu_gl_integer(gl, GL_MAX_UNIFORM_BLOCK_SIZE)
+  const vertex_blocks: integer = ffi.gpu_gl_integer(gl, GL_MAX_VERTEX_UNIFORM_BLOCKS)
+  const fragment_blocks: integer = ffi.gpu_gl_integer(gl, GL_MAX_FRAGMENT_UNIFORM_BLOCKS)
+  const bindings: integer = ffi.gpu_gl_integer(gl, GL_MAX_UNIFORM_BUFFER_BINDINGS)
+  const units: integer = ffi.gpu_gl_integer(gl, GL_MAX_TEXTURE_IMAGE_UNITS)
+  const attribs: integer = ffi.gpu_gl_integer(gl, GL_MAX_VERTEX_ATTRIBS)
+  const caps = Limits { max_texture_size = imin(imin(texture_side, renderbuffer_side), MAX_SIDE),
+                        uniform_alignment = alignment,
+                        max_uniform_block_size = imin(block_size, MAX_BLOCK_SIZE),
+                        max_uniform_slots = imin(imin(vertex_blocks, fragment_blocks), imin(bindings, MAX_SLOTS)),
+                        max_sampler_slots = imin(units, MAX_SLOTS),
+                        max_vertex_attributes = imin(attribs, MAX_ATTRIBUTES),
+                        max_vertex_stride = MAX_STRIDE }
+  const description = version .. " | " .. cstring(ffi.gpu_gl_string(gl, GL_RENDERER))
+  return new_device(Backend { gl = gl, es = es }, owner, epoch, "opengl", es, caps, description)
+end
+
+local function be_create(be: Backend, kind: integer): Handle?
+  const name: integer = ffi.gpu_gl_gen(be.gl, kind)
+  if name == 0 then return nil end
+  return name
+end
+
+local function be_create_shader(be: Backend, stage: integer): Handle?
+  local s = GL_VERTEX_SHADER
+  if stage == STAGE_FRAGMENT then s = GL_FRAGMENT_SHADER end
+  const name: integer = be.gl.CreateShader(s)
+  if name == 0 then return nil end
+  return name
+end
+
+local function be_delete(be: Backend, kind: integer, h: Handle)
+  ffi.gpu_gl_delete(be.gl, kind, h)
+end
+
+local function be_release(_be: Backend, _h: Handle)
+end
+
+local function be_reset(be: Backend)
+  const gl = be.gl
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  gl.BindRenderbuffer(GL_RENDERBUFFER, 0)
+  gl.ActiveTexture(GL_TEXTURE0)
+  gl.BindTexture(GL_TEXTURE_2D, 0)
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0)
+  gl.UseProgram(0)
+end
+
+local function be_error(be: Backend): integer
+  const code: integer = be.gl.GetError()
+  return code
+end
+
+-- Client byte layout, set before every transfer (another user may have left anything): the
+-- baseline values, so nothing needs restoring afterwards.
+local function unpack_reset(gl: foreign *gpu_gl)
+  gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
+  gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1)
+  gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+  gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0)
+  gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0)
+end
+
+local function pack_reset(gl: foreign *gpu_gl)
+  gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+  gl.PixelStorei(GL_PACK_ALIGNMENT, 1)
+  gl.PixelStorei(GL_PACK_ROW_LENGTH, 0)
+  gl.PixelStorei(GL_PACK_SKIP_ROWS, 0)
+  gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0)
+end
+
+-- Buffers are filled through the copy-write binding, which is not vertex-array state.
+local function be_buffer_storage(be: Backend, _: integer, h: Handle, size: integer, dynamic: boolean, zero: boolean)
+  const gl = be.gl
+  local usage = GL_STATIC_DRAW
+  if dynamic then usage = GL_DYNAMIC_DRAW end
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, h)
+  gl.BufferData(GL_COPY_WRITE_BUFFER, size, nil, usage)
+  if zero then ffi.gpu_gl_buffer_zero(gl, GL_COPY_WRITE_BUFFER, size) end
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0)
+end
+
+local function be_buffer_write(be: Backend, _: integer, h: Handle, offset: integer, bytes: string)
+  const gl = be.gl
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, h)
+  gl.BufferSubData(GL_COPY_WRITE_BUFFER, offset, #bytes, bytes)
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0)
+end
+
+local function be_buffer_write_floats(be: Backend, _: integer, h: Handle, offset: integer, data: owned float[],
+                                      first: integer, count: integer)
+  const gl = be.gl
+  const base: foreign *float = data
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, h)
+  gl.BufferSubData(GL_COPY_WRITE_BUFFER, offset, count * 4, base + first)
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0)
+end
+
+local function be_buffer_write_indices(be: Backend, _: integer, h: Handle, offset: integer,
+                                       data: owned unsigned int[], first: integer, count: integer)
+  const gl = be.gl
+  const base: foreign *unsigned int = data
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, h)
+  gl.BufferSubData(GL_COPY_WRITE_BUFFER, offset, count * 4, base + first)
+  gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0)
+end
+
+local function formats_of(format: integer): (integer, integer)
+  if format == FORMAT_R8 then return GL_R8, GL_RED end
+  if format == FORMAT_RGBA8_SRGB then return GL_SRGB8_ALPHA8, GL_RGBA end
+  return GL_RGBA8, GL_RGBA
+end
+
+local function be_texture_storage(be: Backend, h: Handle, format: integer, w: integer, hgt: integer, pixels: string?)
+  const gl = be.gl
+  const internal, layout = formats_of(format)
+  gl.ActiveTexture(GL_TEXTURE0)
+  gl.BindTexture(GL_TEXTURE_2D, h)
+  gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+  gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+  gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_WRAPS[WRAP_CLAMP])
+  gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_WRAPS[WRAP_CLAMP])
+  gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0)
+  unpack_reset(gl)
+  if pixels ~= nil then
+    gl.TexImage2D(GL_TEXTURE_2D, 0, internal, w, hgt, 0, layout, GL_UNSIGNED_BYTE, pixels)
+  else
+    gl.TexImage2D(GL_TEXTURE_2D, 0, internal, w, hgt, 0, layout, GL_UNSIGNED_BYTE, nil)
+  end
+  gl.BindTexture(GL_TEXTURE_2D, 0)
+end
+
+local function be_texture_write(be: Backend, h: Handle, format: integer, x: integer, y: integer, w: integer,
+                                hgt: integer, pixels: string)
+  const gl = be.gl
+  const _, layout = formats_of(format)
+  gl.ActiveTexture(GL_TEXTURE0)
+  gl.BindTexture(GL_TEXTURE_2D, h)
+  unpack_reset(gl)
+  gl.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, hgt, layout, GL_UNSIGNED_BYTE, pixels)
+  gl.BindTexture(GL_TEXTURE_2D, 0)
+end
+
+-- Clears the bound framebuffer's color with every channel written.
+local function clear_color(gl: foreign *gpu_gl, r: float, g: float, b: float, a: float)
+  gl.Disable(GL_SCISSOR_TEST)
+  gl.Disable(GL_RASTERIZER_DISCARD)
+  gl.ColorMask(1, 1, 1, 1)
+  gl.ClearColor(r, g, b, a)
+  gl.Clear(GL_COLOR_BUFFER_BIT)
+end
+
+local function be_texture_clear(be: Backend, fbo: Handle, tex: Handle, r: float, g: float, b: float,
+                                a: float): integer
+  const gl = be.gl
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo)
+  gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
+  const status: integer = gl.CheckFramebufferStatus(GL_FRAMEBUFFER)
+  if status == GL_FRAMEBUFFER_COMPLETE then clear_color(gl, r, g, b, a) end
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
+  return status
+end
+
+local function be_sampler_params(be: Backend, h: Handle, filter: integer, wrap_u: integer, wrap_v: integer)
+  const gl = be.gl
+  gl.SamplerParameteri(h, GL_TEXTURE_MIN_FILTER, GL_FILTERS[filter])
+  gl.SamplerParameteri(h, GL_TEXTURE_MAG_FILTER, GL_FILTERS[filter])
+  gl.SamplerParameteri(h, GL_TEXTURE_WRAP_S, GL_WRAPS[wrap_u])
+  gl.SamplerParameteri(h, GL_TEXTURE_WRAP_T, GL_WRAPS[wrap_v])
+end
+
+-- The whole info log, however long.
+local function info_log(gl: foreign *gpu_gl, program: boolean, name: integer): string
+  local n = 0
+  if program then
+    n = ffi.gpu_gl_program_int(gl, name, GL_INFO_LOG_LENGTH)
+  else
+    n = ffi.gpu_gl_shader_int(gl, name, GL_INFO_LOG_LENGTH)
+  end
+  if n <= 1 then return "(the driver gave no log)" end
+  const buf: owned char[] = foreign char.new_array(n + 1)
+  local flag = 0
+  if program then flag = 1 end
+  const len: integer = ffi.gpu_gl_info_log(gl, flag, name, buf, n + 1)
+  const p: foreign *char = buf
+  return p as string(len)
+end
+
+local function be_shader_compile(be: Backend, h: Handle, source: string): string?
+  const gl = be.gl
+  ffi.gpu_gl_source(gl, h, source, #source)
+  gl.CompileShader(h)
+  const ok: integer = ffi.gpu_gl_shader_int(gl, h, GL_COMPILE_STATUS)
+  if ok ~= 0 then return nil end
+  return info_log(gl, false, h)
+end
+
+local function be_program_link(be: Backend, program: Handle, vs: Handle, fs: Handle, names: {string}): string?
+  const gl = be.gl
+  gl.AttachShader(program, vs)
+  gl.AttachShader(program, fs)
+  for i = 1, #names do gl.BindAttribLocation(program, i - 1, names[i]) end
+  gl.LinkProgram(program)
+  gl.DetachShader(program, vs)
+  gl.DetachShader(program, fs)
+  const ok: integer = ffi.gpu_gl_program_int(gl, program, GL_LINK_STATUS)
+  if ok ~= 0 then return nil end
+  return info_log(gl, true, program)
+end
+
+local function name_buffer(gl: foreign *gpu_gl, program: integer, pname: integer): integer
+  const n: integer = ffi.gpu_gl_program_int(gl, program, pname)
+  if n < 1 then return 2 end
+  return n + 1
+end
+
+local function be_program_attributes(be: Backend, program: Handle): ({string}, {integer})
+  const gl = be.gl
+  const count: integer = ffi.gpu_gl_program_int(gl, program, GL_ACTIVE_ATTRIBUTES)
+  const cap = name_buffer(gl, program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH)
+  const buf: owned char[] = foreign char.new_array(cap)
+  const info: owned int[] = foreign int.new_array(3)
+  const names: {string} = {}
+  const types: {integer} = {}
+  for i = 0, count - 1 do
+    ffi.gpu_gl_active_attrib(gl, program, i, buf, cap, info)
+    const p: foreign *char = buf
+    names[#names + 1] = p as string
+    const t: integer = info[0]
+    types[#types + 1] = t
+  end
+  return names, types
+end
+
+local function be_program_blocks(be: Backend, program: Handle): ({string}, {integer})
+  const gl = be.gl
+  const count: integer = ffi.gpu_gl_program_int(gl, program, GL_ACTIVE_UNIFORM_BLOCKS)
+  const cap = name_buffer(gl, program, GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH)
+  const buf: owned char[] = foreign char.new_array(cap)
+  const names: {string} = {}
+  const sizes: {integer} = {}
+  for i = 0, count - 1 do
+    const size: integer = ffi.gpu_gl_uniform_block(gl, program, i, buf, cap)
+    const p: foreign *char = buf
+    names[#names + 1] = p as string
+    sizes[#sizes + 1] = size
+  end
+  return names, sizes
+end
+
+local function be_program_uniforms(be: Backend, program: Handle): ({string}, {integer}, {integer}, {integer})
+  const gl = be.gl
+  const count: integer = ffi.gpu_gl_program_int(gl, program, GL_ACTIVE_UNIFORMS)
+  const cap = name_buffer(gl, program, GL_ACTIVE_UNIFORM_MAX_LENGTH)
+  const buf: owned char[] = foreign char.new_array(cap)
+  const info: owned int[] = foreign int.new_array(3)
+  const names: {string} = {}
+  const types: {integer} = {}
+  const sizes: {integer} = {}
+  const blocks: {integer} = {}
+  for i = 0, count - 1 do
+    ffi.gpu_gl_active_uniform(gl, program, i, buf, cap, info)
+    const p: foreign *char = buf
+    names[#names + 1] = p as string
+    const t: integer = info[0]
+    const s: integer = info[1]
+    const b: integer = info[2]
+    types[#types + 1] = t
+    sizes[#sizes + 1] = s
+    blocks[#blocks + 1] = b
+  end
+  return names, types, sizes, blocks
+end
+
+local function be_program_bind(be: Backend, program: Handle, block_indices: {integer}, samplers: const {string})
+  const gl = be.gl
+  for i = 1, #block_indices do gl.UniformBlockBinding(program, block_indices[i], i - 1) end
+  if #samplers == 0 then return end
+  gl.UseProgram(program)
+  for i = 1, #samplers do
+    const location: integer = gl.GetUniformLocation(program, samplers[i])
+    if location >= 0 then gl.Uniform1i(location, i - 1) end
+  end
+  gl.UseProgram(0)
+end
+
+local function be_target_attach(be: Backend, fbo: Handle, color: Handle, depth_stencil: Handle?, w: integer,
+                                hgt: integer): integer
+  const gl = be.gl
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo)
+  gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0)
+  if depth_stencil ~= nil then
+    gl.BindRenderbuffer(GL_RENDERBUFFER, depth_stencil)
+    gl.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, hgt)
+    gl.BindRenderbuffer(GL_RENDERBUFFER, 0)
+    gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_stencil)
+  end
+  const status: integer = gl.CheckFramebufferStatus(GL_FRAMEBUFFER)
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
+  return status
+end
+
+local function be_target_clear(be: Backend, fbo: Handle, r: float, g: float, b: float, a: float)
+  const gl = be.gl
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo)
+  clear_color(gl, r, g, b, a)
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+end
+
+local function be_read_pixels(be: Backend, fbo: Handle, w: integer, hgt: integer): string
+  const gl = be.gl
+  const buf: owned unsigned char[] = foreign unsigned char.new_array(w * hgt * 4)
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo)
+  pack_reset(gl)
+  gl.ReadPixels(0, 0, w, hgt, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  ffi.gpu_gl_flip_rows(buf, w * 4, hgt)
+  return buf as string
+end

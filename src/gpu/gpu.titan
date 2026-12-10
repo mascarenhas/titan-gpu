@@ -1,0 +1,352 @@
+--- A portable render-pass GPU API in the style of SDL3 GPU: `Device`, `Buffer`, `Texture`,
+-- `Sampler`, `Shader`, `Pipeline`, `Target` and scoped `Pass`es, over OpenGL 3.3 core or
+-- OpenGL ES 3.0 natively (every entry point resolved through the context owner's loader; no
+-- window-system library is linked) and WebGL2 in the browser.
+--
+-- **Who owns the context.** A device never decides by itself that its GL context is alive or
+-- free. It asks the context's owner (`ContextOwner`: a `cui.Context`, or a `HostContext` for a
+-- host without CUI) before every operation that reaches the context. The owner's *epoch* names
+-- one generation of GL objects: a device belongs to the epoch it was opened in and is dead for
+-- good once the owner reports another one. A dead device makes no GL call at all; closing its
+-- objects only forgets them. The owner also hands the context to one user at a time (a
+-- *ticket*), so one pass or factory runs on a context at a time, whoever asks. One physical
+-- GL context has exactly one owner: never attach a second `HostContext` (or `cui.hud`) to a
+-- context that already has one.
+--
+-- **Errors.** Operations raise `Error` records whose `operation` names the failure:
+-- `gpu.lost` (the context's objects are gone), `gpu.closed`, `gpu.busy` (another user holds
+-- the context, or a pass of this device is open), `gpu.wrong_task` (a `Pass` used from another
+-- Task), `gpu.device` (an object of another device), `gpu.kind`, `gpu.range`, `gpu.unbound`,
+-- `gpu.opaque`, `gpu.opaque_mismatch`, `gpu.borrowed`, `gpu.feedback`, `gpu.gl_error`,
+-- `gpu.errors_foreign`, `gpu.shader`, `gpu.framebuffer`, `gpu.unsupported` and `gpu.poisoned`.
+-- The owner's own errors (for example `cui.Error` `gl.busy`) propagate unchanged.
+--
+-- **Conventions.** Clip space is OpenGL's (y up, z in [-1, 1]); front faces are
+-- counter-clockwise; row 0 of uploaded pixels is v = 0; row 0 of a target's color texture is
+-- the bottom of the picture; `Device:read_pixels` returns rows top to bottom. Uniforms travel
+-- only in std140 uniform blocks, textures only through numbered sampler slots.
+-- @module gpu
+local coroutine = import "coroutine"
+local iteration = import "iteration"
+local strings = import "string"
+
+--- What `gpu` raises.
+record Error
+  --- The kind of failure, such as `"gpu.lost"` or `"gpu.range"`.
+  const operation: string
+  --- Human-readable description.
+  const message: string
+end
+
+--- `"operation: message"`, for logs.
+-- @return Formatted error text.
+function Error:text(): string
+  return self.operation .. ": " .. self.message
+end
+
+local function new_error(operation: string, message: string): Error
+  return Error { operation = operation, message = message }
+end
+
+local function fail(operation: string, message: string)
+  raise new_error(operation, message)
+end
+
+-- Buffers.
+
+--- Per-vertex or per-instance data.
+const BUFFER_VERTEX: integer = 1
+--- 32-bit indices.
+const BUFFER_INDEX: integer = 2
+--- One or more std140 uniform blocks.
+const BUFFER_UNIFORM: integer = 3
+
+-- Texture formats.
+
+--- 8-bit RGBA (straight alpha); the only format a `Target` can draw into.
+const FORMAT_RGBA8: integer = 1
+--- 8-bit sRGB-encoded RGB with linear alpha; decoded to linear when sampled.
+const FORMAT_RGBA8_SRGB: integer = 2
+--- One 8-bit channel; samples as (r, 0, 0, 1).
+const FORMAT_R8: integer = 3
+
+-- Samplers.
+
+--- Nearest texel.
+const FILTER_NEAREST: integer = 1
+--- Bilinear.
+const FILTER_LINEAR: integer = 2
+--- Coordinates outside [0, 1] take the edge texel.
+const WRAP_CLAMP: integer = 1
+--- Coordinates repeat.
+const WRAP_REPEAT: integer = 2
+--- Coordinates repeat mirrored.
+const WRAP_MIRROR: integer = 3
+
+-- Vertex attribute formats.
+
+--- One float.
+const ATTR_FLOAT: integer = 1
+--- Two floats.
+const ATTR_FLOAT2: integer = 2
+--- Three floats.
+const ATTR_FLOAT3: integer = 3
+--- Four floats.
+const ATTR_FLOAT4: integer = 4
+--- Four unsigned bytes, normalized to [0, 1] (a `vec4` in the shader).
+const ATTR_UBYTE4_NORM: integer = 5
+
+-- Rasterizer.
+
+--- No face culling.
+const CULL_NONE: integer = 1
+--- Cull back (clockwise) faces.
+const CULL_BACK: integer = 2
+--- Cull front (counter-clockwise) faces.
+const CULL_FRONT: integer = 3
+
+--- Triangle list.
+const TOPOLOGY_TRIANGLES: integer = 1
+--- Triangle strip.
+const TOPOLOGY_TRIANGLE_STRIP: integer = 2
+--- Line list.
+const TOPOLOGY_LINES: integer = 3
+--- Line strip.
+const TOPOLOGY_LINE_STRIP: integer = 4
+
+-- Depth and stencil comparisons.
+
+--- Never passes.
+const COMPARE_NEVER: integer = 1
+--- Passes when the new value is less.
+const COMPARE_LESS: integer = 2
+--- Passes when equal.
+const COMPARE_EQUAL: integer = 3
+--- Passes when less or equal (the depth default).
+const COMPARE_LESS_EQUAL: integer = 4
+--- Passes when greater.
+const COMPARE_GREATER: integer = 5
+--- Passes when not equal.
+const COMPARE_NOT_EQUAL: integer = 6
+--- Passes when greater or equal.
+const COMPARE_GREATER_EQUAL: integer = 7
+--- Always passes.
+const COMPARE_ALWAYS: integer = 8
+
+-- Stencil operations.
+
+--- Keep the stored value.
+const STENCIL_KEEP: integer = 1
+--- Store 0.
+const STENCIL_ZERO: integer = 2
+--- Store the reference value.
+const STENCIL_REPLACE: integer = 3
+--- Increment, saturating at 255.
+const STENCIL_INCREMENT: integer = 4
+--- Decrement, saturating at 0.
+const STENCIL_DECREMENT: integer = 5
+--- Bitwise invert.
+const STENCIL_INVERT: integer = 6
+--- Increment, wrapping to 0.
+const STENCIL_INCREMENT_WRAP: integer = 7
+--- Decrement, wrapping to 255.
+const STENCIL_DECREMENT_WRAP: integer = 8
+
+-- Blend factors and equations.
+
+const FACTOR_ZERO: integer = 1
+const FACTOR_ONE: integer = 2
+const FACTOR_SRC_COLOR: integer = 3
+const FACTOR_ONE_MINUS_SRC_COLOR: integer = 4
+const FACTOR_DST_COLOR: integer = 5
+const FACTOR_ONE_MINUS_DST_COLOR: integer = 6
+const FACTOR_SRC_ALPHA: integer = 7
+const FACTOR_ONE_MINUS_SRC_ALPHA: integer = 8
+const FACTOR_DST_ALPHA: integer = 9
+const FACTOR_ONE_MINUS_DST_ALPHA: integer = 10
+
+--- source + destination
+const EQUATION_ADD: integer = 1
+--- source - destination
+const EQUATION_SUBTRACT: integer = 2
+--- destination - source
+const EQUATION_REVERSE_SUBTRACT: integer = 3
+--- min(source, destination)
+const EQUATION_MIN: integer = 4
+--- max(source, destination)
+const EQUATION_MAX: integer = 5
+
+--- How a pipeline combines its output with the target. Build one with `blend`, or use a
+-- preset.
+record Blend
+  local const enabled: boolean
+  const src_color: integer
+  const dst_color: integer
+  const src_alpha: integer
+  const dst_alpha: integer
+  const equation: integer
+end
+
+--- No blending: the output replaces the target.
+const BLEND_OPAQUE: Blend = Blend { enabled = false, src_color = FACTOR_ONE, dst_color = FACTOR_ZERO,
+                                    src_alpha = FACTOR_ONE, dst_alpha = FACTOR_ZERO, equation = EQUATION_ADD }
+--- Straight-alpha "over".
+const BLEND_ALPHA: Blend = Blend { enabled = true, src_color = FACTOR_SRC_ALPHA,
+                                   dst_color = FACTOR_ONE_MINUS_SRC_ALPHA, src_alpha = FACTOR_ONE,
+                                   dst_alpha = FACTOR_ONE_MINUS_SRC_ALPHA, equation = EQUATION_ADD }
+--- Premultiplied-alpha "over".
+const BLEND_PREMULTIPLIED: Blend = Blend { enabled = true, src_color = FACTOR_ONE,
+                                          dst_color = FACTOR_ONE_MINUS_SRC_ALPHA, src_alpha = FACTOR_ONE,
+                                          dst_alpha = FACTOR_ONE_MINUS_SRC_ALPHA, equation = EQUATION_ADD }
+--- Adds color scaled by source alpha (glows, lights); keeps the target's alpha.
+const BLEND_ADDITIVE: Blend = Blend { enabled = true, src_color = FACTOR_SRC_ALPHA, dst_color = FACTOR_ONE,
+                                      src_alpha = FACTOR_ZERO, dst_alpha = FACTOR_ONE, equation = EQUATION_ADD }
+--- Multiplies the target's color by the output color (lightmaps); keeps the target's alpha.
+const BLEND_MULTIPLY: Blend = Blend { enabled = true, src_color = FACTOR_DST_COLOR, dst_color = FACTOR_ZERO,
+                                      src_alpha = FACTOR_ZERO, dst_alpha = FACTOR_ONE, equation = EQUATION_ADD }
+
+local const MAX_INT: integer = 0x7FFFFFFF
+local const MAX_SLOTS: integer = 8
+local const MAX_ATTRIBUTES: integer = 16
+local const MAX_STRIDE: integer = 255
+local const MAX_BLOCK_SIZE: integer = 16384
+local const MAX_SIDE: integer = 16384
+
+-- Object kinds (the values of the C enum in gl.h).
+local const KIND_TEXTURE: integer = 0
+local const KIND_BUFFER: integer = 1
+local const KIND_VERTEX_ARRAY: integer = 2
+local const KIND_FRAMEBUFFER: integer = 3
+local const KIND_RENDERBUFFER: integer = 4
+local const KIND_SAMPLER: integer = 5
+local const KIND_PROGRAM: integer = 6
+local const KIND_SHADER: integer = 7
+
+local const STAGE_VERTEX: integer = 1
+local const STAGE_FRAGMENT: integer = 2
+
+-- GL types reported by program reflection (identical in OpenGL, OpenGL ES and WebGL2).
+local const GL_FLOAT: integer = 0x1406
+local const GL_FLOAT_VEC2: integer = 0x8B50
+local const GL_FLOAT_VEC3: integer = 0x8B51
+local const GL_FLOAT_VEC4: integer = 0x8B52
+local const GL_SAMPLER_2D: integer = 0x8B5E
+
+local function imin(a: integer, b: integer): integer
+  if a < b then return a end
+  return b
+end
+
+local function round16(n: integer): integer
+  return (n + 15) // 16 * 16
+end
+
+-- Context ownership -----------------------------------------------------------------------------
+
+--- Whoever owns the GL context a device draws with. `cui.Context` satisfies it as it is;
+-- `HostContext` is the owner for a host without CUI.
+interface ContextOwner
+  --- The generation of GL objects alive now, or 0 when the context cannot be used now (lost,
+  -- retired, closed). Positive and never reused by this owner.
+  function gl_epoch(): integer
+  --- Takes the context for exclusive use. Raises when it is unusable or already held.
+  -- @return The epoch and a positive ticket for `gl_release`.
+  function gl_acquire(who: string): (integer, integer)
+  --- Gives the context back if `ticket` is the active one; otherwise does nothing. Never raises.
+  function gl_release(ticket: integer)
+  --- Whether the GL error flag belongs to the owner and its guests (an App's context), so that
+  -- `gpu` may read and clear it; false on a host's context, whose errors `gpu` never touches.
+  function gl_owns_errors(): boolean
+end
+
+--- The owner of a GL context created by a host without CUI (GLFW, SDL_GL, EGL, an engine).
+-- The host keeps the context current on the calling thread whenever it calls `gpu` with this
+-- owner, and calls `retire` when the context is gone or about to go.
+record HostContext
+  local epoch: integer
+  local next_ticket: integer
+  local active_ticket: integer
+  local holder: string
+  local const owns_errors: boolean
+end
+
+local host_epochs: integer = 0
+
+--- An owner for a host's context.
+-- @param owns_errors The host lets `gpu` read and clear the context's GL error flag (default
+--   false: `gpu` never calls `glGetError` on it).
+function host_context(owns_errors: boolean?): HostContext
+  host_epochs = host_epochs + 1
+  return HostContext { epoch = host_epochs, next_ticket = 0, active_ticket = 0, holder = "",
+                       owns_errors = owns_errors == true }
+end
+
+--- See `ContextOwner.gl_epoch`.
+function HostContext:gl_epoch(): integer
+  return self.epoch
+end
+
+--- See `ContextOwner.gl_acquire`. Raises `gpu.lost` after `retire`, `gpu.busy` while held.
+function HostContext:gl_acquire(who: string): (integer, integer)
+  if self.epoch == 0 then raise new_error("gpu.lost", who .. ": the host retired its GL context") end
+  if self.active_ticket ~= 0 then
+    raise new_error("gpu.busy", who .. " while " .. self.holder .. " holds the GL context")
+  end
+  self.next_ticket = self.next_ticket + 1
+  self.active_ticket = self.next_ticket
+  self.holder = who
+  return self.epoch, self.active_ticket
+end
+
+--- See `ContextOwner.gl_release`.
+function HostContext:gl_release(ticket: integer)
+  if ticket ~= 0 and self.active_ticket == ticket then
+    self.active_ticket = 0
+    self.holder = ""
+  end
+end
+
+--- See `ContextOwner.gl_owns_errors`.
+function HostContext:gl_owns_errors(): boolean
+  return self.owns_errors
+end
+
+--- The context is gone, or will be before the next call: every device opened with this owner
+-- is dead from now on and makes no GL call. Close GPU objects first when the context outlives
+-- them and their GL memory should be freed. Idempotent.
+function HostContext:retire()
+  self.epoch = 0
+end
+
+-- Small records -----------------------------------------------------------------------------------
+
+--- What a device can do, fixed when it opens.
+record Limits
+  --- Largest texture or target side.
+  const max_texture_size: integer
+  --- `Pass:set_uniforms` offsets are multiples of this.
+  const uniform_alignment: integer
+  --- Largest uniform block.
+  const max_uniform_block_size: integer
+  --- Uniform block slots per pipeline.
+  const max_uniform_slots: integer
+  --- Sampler slots per pipeline.
+  const max_sampler_slots: integer
+  --- Vertex plus instance attributes per pipeline.
+  const max_vertex_attributes: integer
+  --- Largest vertex stride in bytes.
+  const max_vertex_stride: integer
+end
+
+--- Straight (not premultiplied) RGBA in [0, 1].
+record Color
+  const r: float
+  const g: float
+  const b: float
+  const a: float
+end
+
+--- A color.
+function rgba(r: float, g: float, b: float, a: float): Color
+  return Color { r = r, g = g, b = b, a = a }
+end

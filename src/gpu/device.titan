@@ -1,0 +1,241 @@
+-- Contributor of `gpu`: devices, exclusive sections, the object ledger and cleanup.
+
+-- One GL object the device made (a texture, buffer, vertex array, framebuffer, renderbuffer,
+-- sampler, program or shader).
+local record Resource
+  const kind: integer
+  const handle: Handle
+end
+
+--- The GL objects of one epoch of one context. Open one with `open_gl` (native) or
+-- `open_webgl2` (browser).
+record Device
+  local const be: Backend
+  local const owner: ContextOwner
+  local const epoch: integer
+  local const owns_errors: boolean
+  local const caps: Limits
+  local const description: string
+  --- `"opengl"` or `"webgl2"`.
+  const backend: string
+  --- The context speaks OpenGL ES 3.0 / WebGL2 (`#version 300 es`) rather than OpenGL 3.3 core.
+  const es: boolean
+  local closed: boolean
+  local poisoned: boolean
+  local in_pass: boolean
+  -- Public objects made and not closed.
+  local objects: integer
+  -- GL objects alive in the context (deleted at Device:close).
+  local const resources: {Resource: boolean}
+  -- GL objects closed while the context was held: deleted at the device's next section.
+  local const doomed: {Resource}
+end
+
+local function new_device(be: Backend, owner: ContextOwner, epoch: integer, backend: string, es: boolean,
+                          caps: Limits, description: string): Device
+  return Device { be = be, owner = owner, epoch = epoch, owns_errors = owner:gl_owns_errors(), caps = caps,
+                  description = description, backend = backend, es = es, closed = false, poisoned = false,
+                  in_pass = false, objects = 0, resources = {}, doomed = {} }
+end
+
+--- Whether the device can be used: not closed, not poisoned, and its epoch is still the
+-- owner's. False for good once the owner moved to another epoch.
+function Device:is_live(): boolean
+  return not self.closed and not self.poisoned and self.owner:gl_epoch() == self.epoch
+end
+
+--- Objects made with this device and not closed yet (Buffers, Textures, Samplers, Shaders,
+-- Pipelines, Targets).
+function Device:live_objects(): integer
+  return self.objects
+end
+
+--- `GL_VERSION | GL_RENDERER` of the context, read when the device opened.
+function Device:describe(): string
+  return self.description
+end
+
+--- What the device can do.
+function Device:limits(): Limits
+  return self.caps
+end
+
+local function Device:usable(op: string)
+  if self.closed then fail("gpu.closed", op .. ": the device is closed") end
+  if self.poisoned then fail("gpu.poisoned", op .. ": the device could not restore the shared GL state") end
+  if self.owner:gl_epoch() ~= self.epoch then fail("gpu.lost", op .. ": the device's GL objects are gone") end
+end
+
+-- Takes the context for one short section (a factory, an upload, a readback) and returns the
+-- ticket. The caller installs `defer self.owner:gl_release(ticket)` at once, then calls
+-- `flush`.
+local function Device:enter(op: string): integer
+  self:usable(op)
+  if self.in_pass then fail("gpu.busy", op .. " while a pass of this device is open") end
+  const epoch, ticket = self.owner:gl_acquire("gpu " .. op)
+  if epoch ~= self.epoch then
+    self.owner:gl_release(ticket)
+    fail("gpu.lost", op .. ": the device's GL objects are gone")
+  end
+  return ticket
+end
+
+-- Deletes the objects that waited for the context. The caller holds it, in this epoch.
+local function Device:flush()
+  const doomed = self.doomed
+  for i = #doomed, 1, -1 do
+    const res = doomed[i]
+    doomed[i] = nil
+    be_delete(self.be, res.kind, res.handle)
+  end
+end
+
+-- Deletes (live epoch) or forgets (dead epoch) one object; never raises.
+local function discard_quietly(be: Backend, res: Resource, live: boolean)
+  if live then be_delete(be, res.kind, res.handle) else be_release(be, res.handle) end
+catch
+end
+
+local function reset_quietly(be: Backend)
+  be_reset(be)
+catch
+end
+
+-- Undoes a factory that failed: what it made is deleted when the epoch is still live (and
+-- the bindings it may have left are reset), forgotten otherwise.
+local function Device:rollback(staged: {Resource})
+  const live = self.owner:gl_epoch() == self.epoch
+  for i = #staged, 1, -1 do discard_quietly(self.be, staged[i], live) end
+  if live then reset_quietly(self.be) end
+end
+
+-- Stages a new object for the factory under way (`staged` is rolled back if it fails).
+local function Device:make(staged: {Resource}, kind: integer, h: Handle?, op: string): Resource
+  if h == nil then
+    if self.owner:gl_epoch() ~= self.epoch then
+      raise new_error("gpu.lost", op .. ": the GL context was lost during the call")
+    end
+    raise new_error("gpu.gl_error", op .. ": the GL implementation made no object")
+  end
+  const res = Resource { kind = kind, handle = h }
+  staged[#staged + 1] = res
+  return res
+end
+
+-- On the owned error channel: clears errors left by other users before a checked call.
+local function Device:drain_errors()
+  if not self.owns_errors then return end
+  for _ = 1, 32 do
+    if be_error(self.be) == 0 then return end
+  end
+end
+
+local function Device:check_errors(op: string)
+  if not self.owns_errors then return end
+  const code = be_error(self.be)
+  if code ~= 0 then fail("gpu.gl_error", strings.format("%s: GL error 0x%04X", op, code)) end
+end
+
+local function Device:check_epoch(op: string)
+  if self.owner:gl_epoch() ~= self.epoch then fail("gpu.lost", op .. ": the GL context was lost during the call") end
+end
+
+-- The last step of a factory: errors and epoch checked, then the staged objects belong to
+-- the device.
+local function Device:commit(staged: {Resource}, op: string)
+  self:check_errors(op)
+  self:check_epoch(op)
+  for i = 1, #staged do self.resources[staged[i]] = true end
+  self.objects = self.objects + 1
+end
+
+-- Closes one object of a public record. Never raises: in a dead epoch the object is only
+-- forgotten; while the context is held (this device's pass, another user) the delete waits.
+local function Device:discard(res: Resource)
+  const present? = self.resources[res]
+  if present == nil then return end
+  self.resources[res] = nil
+  if self.owner:gl_epoch() ~= self.epoch then
+    discard_quietly(self.be, res, false)
+    return
+  end
+  if self.in_pass then
+    self.doomed[#self.doomed + 1] = res
+    return
+  end
+  local ticket = 0
+  do
+    local epoch = 0
+    epoch, ticket = self.owner:gl_acquire("gpu close")
+    if epoch ~= self.epoch then ticket = 0 end
+  catch
+    ticket = 0
+  end
+  if ticket == 0 then
+    self.doomed[#self.doomed + 1] = res
+    return
+  end
+  defer self.owner:gl_release(ticket)
+  for i = #self.doomed, 1, -1 do
+    const old = self.doomed[i]
+    self.doomed[i] = nil
+    discard_quietly(self.be, old, true)
+  end
+  discard_quietly(self.be, res, true)
+end
+
+-- A public record was closed.
+local function Device:forget_object()
+  if not self.closed then self.objects = self.objects - 1 end
+end
+
+-- Every object of the device, deleted (live) or forgotten (dead); the ledger empties.
+local function Device:drop_all(live: boolean)
+  const all: {Resource} = {}
+  for res, _ in iteration.pairs(self.resources) do all[#all + 1] = res end
+  for i = 1, #all do
+    self.resources[all[i]] = nil
+    discard_quietly(self.be, all[i], live)
+  end
+  for i = #self.doomed, 1, -1 do
+    const res = self.doomed[i]
+    self.doomed[i] = nil
+    discard_quietly(self.be, res, live)
+  end
+end
+
+--- Deletes every GL object the device made and still holds (its objects then raise
+-- `gpu.closed`). Idempotent. In a dead epoch it only forgets them. Inside this device's own
+-- pass the deletes happen when the pass ends. Raises the owner's busy error, leaving the
+-- device open, when another user holds the context (call it again later).
+function Device:close()
+  if self.closed then return end
+  if self.in_pass then
+    self.closed = true
+    self.objects = 0
+    return
+  end
+  if self.owner:gl_epoch() ~= self.epoch then
+    self.closed = true
+    self.objects = 0
+    self:drop_all(false)
+    return
+  end
+  const epoch, ticket = self.owner:gl_acquire("gpu Device:close")
+  defer self.owner:gl_release(ticket)
+  self.closed = true
+  self.objects = 0
+  self:drop_all(epoch == self.epoch)
+end
+
+--- The first pending GL error of the context, clearing it (0: none). Only on an owned error
+-- channel (`ContextOwner.gl_owns_errors`); raises `gpu.errors_foreign` on a host's context.
+function Device:take_error(): integer
+  if not self.owns_errors then
+    raise new_error("gpu.errors_foreign", "Device:take_error: the GL error flag belongs to the host")
+  end
+  const ticket = self:enter("take_error")
+  defer self.owner:gl_release(ticket)
+  self:flush()
+  return be_error(self.be)
+end
