@@ -82,13 +82,13 @@ end
 -- (inside a pass); call it again later.
 function Host:close()
   if self.closed then return end
+  const dev? = self.dev
+  if dev ~= nil then dev:close() end
+  self.dev = nil
   for i = #self.viewports, 1, -1 do
     const v? = self.viewports[i]
     if v ~= nil then v:close() end
   end
-  const dev? = self.dev
-  if dev ~= nil then dev:close() end
-  self.dev = nil
   self.closed = true
 end
 
@@ -137,8 +137,10 @@ local function Viewport:stage(dev: gpu.Device, width: integer, height: integer):
   const color = lend(dev, image)
   defer if not ok then color:close() end
   const target = dev:create_target(color, self.depth, true)
+  defer if not ok then target:close() end
+  const lease = Lease { dev = dev, image = image, color = color, target = target }
   ok = true
-  return Lease { dev = dev, image = image, color = color, target = target }
+  return lease
 end
 
 --- The target to draw the picture into, `width_px` x `height_px` pixels, or nil when the host

@@ -64,11 +64,11 @@ local function be_set_pipeline(be: Backend, p: Pipeline, opaque: boolean, stenci
     gl.Disable(GL_DEPTH_TEST)
   end
   gl.DepthMask(flag(p.depth_write))
+  gl.FrontFace(GL_CCW)
   if p.cull == CULL_NONE then
     gl.Disable(GL_CULL_FACE)
   else
     gl.Enable(GL_CULL_FACE)
-    gl.FrontFace(GL_CCW)
     if p.cull == CULL_FRONT then gl.CullFace(GL_FRONT) else gl.CullFace(GL_BACK) end
   end
   const s? = p.stencil

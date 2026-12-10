@@ -45,11 +45,7 @@ local function Device:end_pass(pass: Pass, body_ok: boolean)
   catch
     restored = false
   end
-  for i = #self.doomed, 1, -1 do
-    const res = self.doomed[i]
-    self.doomed[i] = nil
-    discard_quietly(self.be, res, true)
-  end
+  self:drain_quietly(true)
   if self.closed then self:drop_all(true) end
   if not restored then
     self.poisoned = true
@@ -181,6 +177,7 @@ function Pass:set_uniforms(slot: integer, buffer: Buffer, offset: integer?, size
   const need = round16(p.blocks[slot + 1].byte_size)
   if offset == nil and size == nil then
     if buffer.byte_size < need then fail("gpu.range", "set_uniforms: the buffer is smaller than the block") end
+    if slot + 1 > self.slots then self.slots = slot + 1 end
     be_set_uniforms(self.dev.be, slot, buffer.res.handle, 0, buffer.byte_size, true)
   else
     const off = offset or 0
@@ -192,10 +189,10 @@ function Pass:set_uniforms(slot: integer, buffer: Buffer, offset: integer?, size
     if n < need or n > buffer.byte_size - off then
       fail("gpu.range", "set_uniforms: the range must hold the block and lie inside the buffer")
     end
+    if slot + 1 > self.slots then self.slots = slot + 1 end
     be_set_uniforms(self.dev.be, slot, buffer.res.handle, off, n, false)
   end
   self.uniforms[slot + 1] = buffer
-  if slot + 1 > self.slots then self.slots = slot + 1 end
 end
 
 --- Binds `texture`, read through `sampler`, to sampler slot `slot` (0-based).
@@ -209,10 +206,10 @@ function Pass:set_texture(slot: integer, texture: Texture, sampler: Sampler)
   if sampler.closed then fail("gpu.closed", "set_texture: sampler used after close") end
   const t? = self.target
   if t ~= nil and t.color == texture then fail("gpu.feedback", "set_texture: the texture is this pass's own target") end
+  if slot + 1 > self.units then self.units = slot + 1 end
   be_set_texture(self.dev.be, slot, texture.handle, sampler.res.handle)
   self.textures[slot + 1] = texture
   self.samplers[slot + 1] = sampler
-  if slot + 1 > self.units then self.units = slot + 1 end
 end
 
 --- Draws into a sub-rectangle (pixels, origin bottom-left). The pass starts with the whole

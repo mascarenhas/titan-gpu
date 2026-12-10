@@ -229,6 +229,49 @@ function test_ownership_against_cui(_: test.Context)
   s.expect("gpu.closed", function () dead:target_for(4, 4) end, "a closed viewport")
 end
 
+-- CR-A8: a busy Host:close raises gl.busy and leaves both the host and all child viewports
+-- live and usable once the external ticket is released.
+function test_busy_host_close_preserves_viewports(_: test.Context)
+  const window = s.gl_app("gpu.cui busy host close")
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+  const painter = s.painter(host)
+  defer painter:close()
+  local it: gcui.Interaction? = nil
+  s.frames(window, 3, function (u: cui.Context)
+    it = view:show(u, "scene", function (t: gpu.Target)
+      painter:halves(t, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    end, true, cui.px(100.0), cui.px(60.0))
+  end)
+  const dev? = host:device()
+  test.assert(dev ~= nil, "device opened")
+  const _, ticket = ui:gl_acquire("external holder")
+  s.expect("gl.busy", function () host:close() end, "busy Host:close refuses")
+  ui:gl_release(ticket)
+  test.assert(host:device() == dev, "host keeps its live device after busy close")
+  const target? = view:target_for(64, 48)
+  test.assert(target ~= nil and target:is_usable(), "child viewport remains live and usable after busy close")
+  -- The viewport still renders and paints cleanly on subsequent frames.
+  s.frames(window, 2, function (u: cui.Context)
+    it = view:show(u, "scene", function (t: gpu.Target)
+      painter:halves(t, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+    end, true, cui.px(100.0), cui.px(60.0))
+  end)
+  const shot? = window:screenshot()
+  const r? = it
+  test.assert(shot ~= nil and r ~= nil, "screenshot after busy close")
+  if shot ~= nil and r ~= nil then
+    const x, y = inside(r, 0.5, 0.5)
+    s.expect_at(shot, ui:dpi_scale(), x, y, s.GREEN, "viewport renders after rejected Host:close")
+  end
+  host:close()
+  s.expect("gpu.closed", function () view:target_for(32, 32) end, "viewport closed once Host:close succeeds")
+end
+
 function test_two_hosts_and_close_in_frame(_: test.Context)
   const window = s.gl_app("gpu.cui two hosts")
   defer window:close()

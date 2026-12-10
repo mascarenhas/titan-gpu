@@ -330,7 +330,7 @@ void host_dirty(void) {
     real_Enable(0x0BE2); real_BlendFuncSeparate(0, 0, 0, 0);         /* blend ZERO, ZERO */
     real_BlendEquationSeparate(0x8007, 0x8007);                     /* MIN */
     real_Enable(0x0B71); real_DepthFunc(0x0200);                    /* depth test NEVER */
-    real_Enable(0x0B44); real_CullFace(0x0408);                     /* cull FRONT_AND_BACK */
+    real_Enable(0x0B44); real_CullFace(0x0408); real_FrontFace(0x0900); /* cull FRONT_AND_BACK, CW */
     real_Enable(0x0B90); real_StencilFunc(0x0200, 1, 0xFF);         /* stencil NEVER */
     real_Enable(0x8C89);                                            /* rasterizer discard */
     real_Enable(0x80A0);                                            /* sample coverage */

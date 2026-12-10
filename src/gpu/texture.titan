@@ -33,11 +33,11 @@ end
 -- One section that clears texture `tex` to `color` through a scratch framebuffer.
 local function Device:clear_texture(staged: {Resource}, tex: Handle, r: float, g: float, b: float, a: float,
                                     op: string)
-  const fbo = self:make(staged, KIND_FRAMEBUFFER, be_create(self.be, KIND_FRAMEBUFFER), op)
+  const fbo = self:make(staged, KIND_FRAMEBUFFER, op)
   const status = be_texture_clear(self.be, fbo.handle, tex, r, g, b, a)
   self:check_epoch(op)
-  staged[#staged] = nil
   be_delete(self.be, KIND_FRAMEBUFFER, fbo.handle)
+  staged[#staged] = nil
   if status ~= 0 then fail("gpu.framebuffer", strings.format("%s: framebuffer incomplete (0x%04X)", op, status)) end
 end
 
@@ -62,13 +62,14 @@ function Device:create_texture(width: integer, height: integer, pixels: string?,
   local committed = false
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
-  const res = self:make(staged, KIND_TEXTURE, be_create(self.be, KIND_TEXTURE), "create_texture")
+  const res = self:make(staged, KIND_TEXTURE, "create_texture")
   be_texture_storage(self.be, res.handle, fmt, width, height, pixels)
   if pixels == nil then self:clear_texture(staged, res.handle, 0.0, 0.0, 0.0, 0.0, "create_texture") end
+  const out = Texture { dev = self, res = res, handle = res.handle, width = width, height = height, format = fmt,
+                        borrowed = false, opacity = OPACITY_UNASSIGNED, alpha_ready = false, closed = false }
   self:commit(staged, "create_texture")
   committed = true
-  return Texture { dev = self, res = res, handle = res.handle, width = width, height = height, format = fmt,
-                   borrowed = false, opacity = OPACITY_UNASSIGNED, alpha_ready = false, closed = false }
+  return out
 end
 
 -- A texture another owner of the context made and lends (a CUI Image, for `gpu.cui`): an
@@ -88,10 +89,11 @@ local function borrow_texture(dev: Device, handle: Handle, width: integer, heigh
   defer if not committed then dev:rollback(staged) end
   dev:drain_errors()
   dev:clear_texture(staged, handle, 0.0, 0.0, 0.0, 1.0, "borrow_texture")
+  const out = Texture { dev = dev, res = nil, handle = handle, width = width, height = height, format = FORMAT_RGBA8,
+                        borrowed = true, opacity = OPACITY_OPAQUE, alpha_ready = true, closed = false }
   dev:commit(staged, "borrow_texture")
   committed = true
-  return Texture { dev = dev, res = nil, handle = handle, width = width, height = height, format = FORMAT_RGBA8,
-                   borrowed = true, opacity = OPACITY_OPAQUE, alpha_ready = true, closed = false }
+  return out
 end
 
 --- Replaces a `width` x `height` rectangle at (`x`, `y`) with `pixels` (rows from v = `y`).
@@ -160,11 +162,12 @@ function Device:create_sampler(filter: integer?, wrap_u: integer?, wrap_v: integ
   local committed = false
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
-  const res = self:make(staged, KIND_SAMPLER, be_create(self.be, KIND_SAMPLER), "create_sampler")
+  const res = self:make(staged, KIND_SAMPLER, "create_sampler")
   be_sampler_params(self.be, res.handle, f, u, v)
+  const out = Sampler { dev = self, res = res, filter = f, wrap_u = u, wrap_v = v, closed = false }
   self:commit(staged, "create_sampler")
   committed = true
-  return Sampler { dev = self, res = res, filter = f, wrap_u = u, wrap_v = v, closed = false }
+  return out
 end
 
 --- Whether `close` ran (or the device was closed).

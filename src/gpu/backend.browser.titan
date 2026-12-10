@@ -26,6 +26,8 @@ local const GL_UNSIGNED_INT: integer = 0x1405
 local record Backend
   -- Borrowed from the context's owner (the App's presenter, the host page), never closed here.
   const gl: browser.BrowserHandle
+  -- The owning Device (set once by new_device), for epoch checks and poisoning on failed cleanup.
+  dev: Device?
   -- BrowserHandles the backend holds now (GL objects and transient values).
   handles: integer
 end
@@ -68,6 +70,10 @@ local function webgl_failure(op: string, err: value): value
     return new_error("gpu.gl_error", "WebGL2 " .. op .. " threw: " .. message)
   end
   return err
+end
+
+local function close_browser_error(err: value)
+  if err is browser.BrowserError then (err as browser.BrowserError):close() end
 end
 
 -- Releases a value the backend has no use for (a handle where none was expected).
@@ -120,23 +126,23 @@ local function drop(be: Backend, h: Handle)
   be.handles = be.handles - 1
 end
 
+-- Whether the WebGL2 context itself reports lost (before the owner has heard of it).
+local function be_is_lost(be: Backend): boolean
+  return truth(be.gl:invoke("isContextLost"))
+catch
+  raise webgl_failure("isContextLost", error)
+end
+
+local function be_attach(be: Backend, dev: Device)
+  be.dev = dev
+end
+
 -- Raises gpu.lost when the context is lost: from a real loss until the owner hears of it,
 -- WebGL2 calls do nothing and object creation hands out dead objects (or null).
 local function check_lost(be: Backend, op: string)
-  if truth(be.gl:invoke("isContextLost")) then
+  if be_is_lost(be) then
     raise new_error("gpu.lost", op .. ": the WebGL2 context is lost")
   end
-end
-
--- The object a create call made, now owned (nil: none). An object of a lost context is
--- released at once (no GL call) and the factory raises gpu.lost.
-local function created(be: Backend, v: BV, op: string): Handle?
-  const h? = take(be, v)
-  if truth(be.gl:invoke("isContextLost")) then
-    if h ~= nil then drop(be, h) end
-    raise new_error("gpu.lost", op .. ": the WebGL2 context is lost")
-  end
-  return h
 end
 
 local function int_parameter(be: Backend, pname: integer): integer
@@ -150,7 +156,7 @@ end
 function open_webgl2(gl: browser.BrowserHandle, owner: ContextOwner): Device
   const epoch, ticket = owner:gl_acquire("gpu.open_webgl2")
   defer owner:gl_release(ticket)
-  const be = Backend { gl = gl, handles = 0 }
+  const be = Backend { gl = gl, dev = nil, handles = 0 }
   const version = text_of(gl:invoke("getParameter", e(GL_VERSION)))
   if strings.sub(version, 1, 9) ~= "WebGL 2.0" then
     fail("gpu.unsupported", "open_webgl2: needs a WebGL2 context, the context is '" .. version .. "'")
@@ -185,7 +191,7 @@ local const DELETERS: {string} = { "deleteTexture", "deleteBuffer", "deleteVerte
                                    "deleteRenderbuffer", "deleteSampler", "deleteProgram", "deleteShader" }
 
 local function be_create(be: Backend, kind: integer): Handle?
-  return created(be, be.gl:invoke(CREATORS[kind + 1]), CREATORS[kind + 1])
+  return take(be, be.gl:invoke(CREATORS[kind + 1]))
 catch
   raise webgl_failure(CREATORS[kind + 1], error)
 end
@@ -193,14 +199,14 @@ end
 local function be_create_shader(be: Backend, stage: integer): Handle?
   local s = GL_VERTEX_SHADER
   if stage == STAGE_FRAGMENT then s = GL_FRAGMENT_SHADER end
-  return created(be, be.gl:invoke("createShader", e(s)), "createShader")
+  return take(be, be.gl:invoke("createShader", e(s)))
 catch
   raise webgl_failure("createShader", error)
 end
 
 local function be_delete(be: Backend, kind: integer, h: Handle)
-  defer drop(be, h)
   be.gl:invoke(DELETERS[kind + 1], BV.is_handle(h))
+  drop(be, h)
 catch
   raise webgl_failure(DELETERS[kind + 1], error)
 end
@@ -263,22 +269,63 @@ local function upload_target(be: Backend, kind: integer, h: Handle): integer
   return GL_COPY_WRITE_BUFFER
 end
 
+local const UNBIND_BUFFER: integer = 1
+local const UNBIND_TEXTURE: integer = 2
+local const UNBIND_FRAMEBUFFER: integer = 3
+local const UNBIND_RENDERBUFFER: integer = 4
+local const UNBIND_PROGRAM: integer = 5
+
+-- Epoch-checked binding cleanup helper. Preserves any initiating error (poisoning if cleanup
+-- also fails on a live epoch); when the body succeeded and cleanup fails on a live epoch,
+-- poisons the device and raises gpu.poisoned.
+local function finish_binding(be: Backend, kind: integer, target: integer, op: string, body_ok: boolean)
+  const dev? = be.dev
+  if dev == nil or dev.owner:gl_epoch() ~= dev.epoch then return end
+  local restored = true
+  do
+    const gl = be.gl
+    if kind == UNBIND_BUFFER then
+      gl:invoke("bindBuffer", e(target), V_NIL)
+    elseif kind == UNBIND_TEXTURE then
+      if not body_ok then gl:invoke("activeTexture", e(GL_TEXTURE0)) end
+      gl:invoke("bindTexture", e(GL_TEXTURE_2D), V_NIL)
+    elseif kind == UNBIND_FRAMEBUFFER then
+      gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+    elseif kind == UNBIND_RENDERBUFFER then
+      gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), V_NIL)
+    else
+      gl:invoke("useProgram", V_NIL)
+    end
+  catch
+    close_browser_error(error)
+    restored = false
+  end
+  if not restored and dev.owner:gl_epoch() == dev.epoch then
+    dev.poisoned = true
+    if body_ok then fail("gpu.poisoned", op .. ": the shared GL state could not be restored") end
+  end
+end
+
 -- WebGL2 zero-initializes every buffer's storage, so `zero` needs no fill here.
 local function be_buffer_storage(be: Backend, kind: integer, h: Handle, size: integer, dynamic: boolean,
                                  _zero: boolean)
   local usage = GL_STATIC_DRAW
   if dynamic then usage = GL_DYNAMIC_DRAW end
   const target = upload_target(be, kind, h)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_BUFFER, target, "bufferData", body_ok)
   be.gl:invoke("bufferData", e(target), num(size), e(usage))
-  be.gl:invoke("bindBuffer", e(target), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("bufferData", error)
 end
 
 local function be_buffer_write(be: Backend, kind: integer, h: Handle, offset: integer, bytes: string)
   const target = upload_target(be, kind, h)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_BUFFER, target, "bufferSubData", body_ok)
   browser.webgl_buffer_sub_data(be.gl, target, offset, bytes)
-  be.gl:invoke("bindBuffer", e(target), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("bufferSubData", error)
 end
@@ -286,8 +333,10 @@ end
 local function be_buffer_write_floats(be: Backend, kind: integer, h: Handle, offset: integer, data: owned float[],
                                       first: integer, count: integer)
   const target = upload_target(be, kind, h)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_BUFFER, target, "bufferSubData", body_ok)
   browser.webgl_buffer_sub_data_f32(be.gl, target, offset, data, first, count)
-  be.gl:invoke("bindBuffer", e(target), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("bufferSubData", error)
 end
@@ -298,8 +347,10 @@ local function be_buffer_write_indices(be: Backend, kind: integer, h: Handle, of
                                        data: owned unsigned int[], first: integer, count: integer)
   const base: foreign *unsigned int = data
   const target = upload_target(be, kind, h)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_BUFFER, target, "bufferSubData", body_ok)
   browser.webgl_buffer_sub_data_ptr(be.gl, target, offset, base + first, count * 4)
-  be.gl:invoke("bindBuffer", e(target), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("bufferSubData", error)
 end
@@ -316,6 +367,8 @@ local function be_texture_storage(be: Backend, h: Handle, format: integer, w: in
   const target = e(GL_TEXTURE_2D)
   gl:invoke("activeTexture", e(GL_TEXTURE0))
   gl:invoke("bindTexture", target, BV.is_handle(h))
+  local body_ok = false
+  defer finish_binding(be, UNBIND_TEXTURE, 0, "texImage2D", body_ok)
   gl:invoke("texParameteri", target, e(GL_TEXTURE_MIN_FILTER), e(GL_LINEAR))
   gl:invoke("texParameteri", target, e(GL_TEXTURE_MAG_FILTER), e(GL_LINEAR))
   gl:invoke("texParameteri", target, e(GL_TEXTURE_WRAP_S), e(GL_WRAPS[WRAP_CLAMP]))
@@ -327,7 +380,7 @@ local function be_texture_storage(be: Backend, h: Handle, format: integer, w: in
   else
     browser.webgl_tex_image_2d_ptr(gl, GL_TEXTURE_2D, 0, internal, w, hgt, layout, GL_UNSIGNED_BYTE, nil, 0)
   end
-  gl:invoke("bindTexture", target, V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("texImage2D", error)
 end
@@ -338,9 +391,11 @@ local function be_texture_write(be: Backend, h: Handle, format: integer, x: inte
   const _, layout = formats_of(format)
   gl:invoke("activeTexture", e(GL_TEXTURE0))
   gl:invoke("bindTexture", e(GL_TEXTURE_2D), BV.is_handle(h))
+  local body_ok = false
+  defer finish_binding(be, UNBIND_TEXTURE, 0, "texSubImage2D", body_ok)
   unpack_reset(gl)
   browser.webgl_tex_sub_image_2d(gl, GL_TEXTURE_2D, 0, x, y, w, hgt, layout, GL_UNSIGNED_BYTE, pixels)
-  gl:invoke("bindTexture", e(GL_TEXTURE_2D), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("texSubImage2D", error)
 end
@@ -358,11 +413,13 @@ local function be_texture_clear(be: Backend, fbo: Handle, tex: Handle, r: float,
                                 a: float): integer
   const gl = be.gl
   gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
+  local body_ok = false
+  defer finish_binding(be, UNBIND_FRAMEBUFFER, 0, "clear", body_ok)
   gl:invoke("framebufferTexture2D", e(GL_FRAMEBUFFER), e(GL_COLOR_ATTACHMENT0), e(GL_TEXTURE_2D), BV.is_handle(tex),
             e(0))
   const status = int_of(gl:invoke("checkFramebufferStatus", e(GL_FRAMEBUFFER)))
   if status == GL_FRAMEBUFFER_COMPLETE then clear_color(gl, r, g, b, a) end
-  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  body_ok = true
   if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
   return status
 catch
@@ -491,6 +548,8 @@ local function be_program_bind(be: Backend, program: Handle, block_indices: {int
   for i = 1, #block_indices do gl:invoke("uniformBlockBinding", p, num(block_indices[i]), num(i - 1)) end
   if #samplers == 0 then return end
   gl:invoke("useProgram", p)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_PROGRAM, 0, "uniformBlockBinding", body_ok)
   for i = 1, #samplers do
     const location? = take(be, gl:invoke("getUniformLocation", p, BV.is_string(samplers[i])))
     if location ~= nil then
@@ -498,7 +557,7 @@ local function be_program_bind(be: Backend, program: Handle, block_indices: {int
       gl:invoke("uniform1i", BV.is_handle(location), num(i - 1))
     end
   end
-  gl:invoke("useProgram", V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("uniformBlockBinding", error)
 end
@@ -508,17 +567,23 @@ local function be_target_attach(be: Backend, fbo: Handle, color: Handle, depth_s
   const gl = be.gl
   const framebuffer = e(GL_FRAMEBUFFER)
   gl:invoke("bindFramebuffer", framebuffer, BV.is_handle(fbo))
+  local body_ok = false
+  defer finish_binding(be, UNBIND_FRAMEBUFFER, 0, "framebufferTexture2D", body_ok)
   gl:invoke("framebufferTexture2D", framebuffer, e(GL_COLOR_ATTACHMENT0), e(GL_TEXTURE_2D), BV.is_handle(color),
             e(0))
   if depth_stencil ~= nil then
     const rb = BV.is_handle(depth_stencil)
-    gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), rb)
-    gl:invoke("renderbufferStorage", e(GL_RENDERBUFFER), e(GL_DEPTH24_STENCIL8), num(w), num(hgt))
-    gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), V_NIL)
+    do
+      gl:invoke("bindRenderbuffer", e(GL_RENDERBUFFER), rb)
+      local rb_ok = false
+      defer finish_binding(be, UNBIND_RENDERBUFFER, 0, "renderbufferStorage", rb_ok)
+      gl:invoke("renderbufferStorage", e(GL_RENDERBUFFER), e(GL_DEPTH24_STENCIL8), num(w), num(hgt))
+      rb_ok = true
+    end
     gl:invoke("framebufferRenderbuffer", framebuffer, e(GL_DEPTH_STENCIL_ATTACHMENT), e(GL_RENDERBUFFER), rb)
   end
   const status = int_of(gl:invoke("checkFramebufferStatus", framebuffer))
-  gl:invoke("bindFramebuffer", framebuffer, V_NIL)
+  body_ok = true
   if status == GL_FRAMEBUFFER_COMPLETE then return 0 end
   return status
 catch
@@ -528,8 +593,10 @@ end
 local function be_target_clear(be: Backend, fbo: Handle, r: float, g: float, b: float, a: float)
   const gl = be.gl
   gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
+  local body_ok = false
+  defer finish_binding(be, UNBIND_FRAMEBUFFER, 0, "clear", body_ok)
   clear_color(gl, r, g, b, a)
-  gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  body_ok = true
 catch
   raise webgl_failure("clear", error)
 end
@@ -540,7 +607,8 @@ local function be_read_pixels(be: Backend, fbo: Handle, w: integer, hgt: integer
   const stride = w * 4
   const buf: owned unsigned char[] = foreign unsigned char.new_array(stride * hgt)
   gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), BV.is_handle(fbo))
-  defer gl:invoke("bindFramebuffer", e(GL_FRAMEBUFFER), V_NIL)
+  local body_ok = false
+  defer finish_binding(be, UNBIND_FRAMEBUFFER, 0, "readPixels", body_ok)
   pack_reset(gl)
   browser.webgl_read_pixels_u8(gl, 0, 0, w, hgt, GL_RGBA, GL_UNSIGNED_BYTE, buf)
   -- WebGL2 reads rows bottom to top; the contract returns them top to bottom.
@@ -550,7 +618,9 @@ local function be_read_pixels(be: Backend, fbo: Handle, w: integer, hgt: integer
     const p = (base + row * stride) as foreign *char
     rows:write(p as string(stride))
   end
-  return rows:drain()
+  const out = rows:drain()
+  body_ok = true
+  return out
 catch
   raise webgl_failure("readPixels", error)
 end

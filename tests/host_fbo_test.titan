@@ -1,0 +1,65 @@
+-- CR-F2: external host non-zero framebuffer contract.
+-- Every gpu section other than `screen_pass` leaves framebuffer 0 bound; an external host with
+-- a non-zero framebuffer rebinds its framebuffer before `screen_pass` (and before its own draws
+-- or `Hud:render`), and `screen_pass` draws into that framebuffer and leaves it bound.
+local host = import "gl_host"
+local gpu = import "gpu"
+local s = import "gpu_support"
+local strings = import "string"
+local test = import "test"
+
+function test_nonzero_host_fbo_contract(_: test.Context)
+  local _, dev = s.fresh(false)
+  const pipeline = s.paint_pipeline(dev)
+  const green = s.paint(dev, 0.0, 1.0, 0.0, 1.0)
+  const red = s.paint(dev, 1.0, 0.0, 0.0, 1.0)
+  -- Clear default framebuffer 0 to transparent black so any stray draw into FBO 0 is visible.
+  host.bind_framebuffer(false)
+  dev:screen_pass(s.SIZE, s.SIZE, function (_: gpu.Pass) end, gpu.rgba(0.0, 0.0, 0.0, 0.0))
+  test.assert(host.pixel(5, 5) == 0x00000000, "default framebuffer starts clear")
+  -- Bind the host's non-zero framebuffer and clear it blue via screen_pass.
+  const fbo = host.bind_framebuffer(true)
+  test.assert(fbo ~= 0, "host framebuffer must be non-zero")
+  dev:screen_pass(s.SIZE, s.SIZE, function (_: gpu.Pass) end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
+  test.assert(host.check_baseline(0, 0, fbo) == "", "screen_pass keeps host FBO: " .. host.check_baseline(0, 0, fbo))
+  test.assert(host.pixel(50, 50) == 0x0000FFFF, "host FBO cleared blue")
+  -- Documented contract: factories, offscreen passes, and read_pixels leave FBO 0 bound.
+  const tex = dev:create_texture(4, 4)
+  test.assert(strings.find(host.check_baseline(0, 0, 0), "FRAMEBUFFER", 1, true) == nil,
+              "create_texture without pixels leaves FBO 0 bound")
+  host.bind_framebuffer(true)
+  const off = dev:create_target(tex)
+  test.assert(strings.find(host.check_baseline(0, 0, 0), "FRAMEBUFFER", 1, true) == nil,
+              "create_target leaves FBO 0 bound")
+  host.bind_framebuffer(true)
+  s.fill(dev, off, pipeline, red)
+  test.assert(strings.find(host.check_baseline(0, 0, 0), "FRAMEBUFFER", 1, true) == nil,
+              "offscreen pass leaves FBO 0 bound")
+  host.bind_framebuffer(true)
+  const px = dev:read_pixels(off)
+  s.expect_pixel(px, 4, 1, 1, 255, 0, 0, 255, "offscreen target drew red")
+  test.assert(strings.find(host.check_baseline(0, 0, 0), "FRAMEBUFFER", 1, true) == nil,
+              "read_pixels leaves FBO 0 bound")
+  -- Host rebinds its non-zero FBO before screen_pass: pixels land in the host FBO, not FBO 0.
+  host.bind_framebuffer(true)
+  dev:screen_pass(s.SIZE, s.SIZE, function (p: gpu.Pass)
+    p:set_pipeline(pipeline)
+    p:set_uniforms(0, green)
+    p:set_viewport(0, 0, 32, 32)
+    p:draw(0, 3)
+  end)
+  test.assert(host.check_baseline(0, 1, fbo) == "",
+              "screen_pass leaves host FBO bound: " .. host.check_baseline(0, 1, fbo))
+  test.assert(host.pixel(5, 5) == 0x00FF00FF, "green sub-viewport landed in host FBO")
+  test.assert(host.pixel(50, 50) == 0x0000FFFF, "outside sub-viewport stayed blue in host FBO")
+  -- Default framebuffer 0 remained untouched.
+  host.bind_framebuffer(false)
+  test.assert(host.pixel(5, 5) == 0x00000000, "nothing leaked into default framebuffer 0")
+  off:close()
+  tex:close()
+  red:close()
+  green:close()
+  pipeline:close()
+  dev:close()
+  test.assert(host.take_error() == 0, "no GL error on foreign host context")
+end

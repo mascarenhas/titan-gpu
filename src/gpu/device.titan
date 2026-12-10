@@ -33,9 +33,11 @@ end
 
 local function new_device(be: Backend, owner: ContextOwner, epoch: integer, backend: string, es: boolean,
                           caps: Limits, description: string): Device
-  return Device { be = be, owner = owner, epoch = epoch, owns_errors = owner:gl_owns_errors(), caps = caps,
-                  description = description, backend = backend, es = es, closed = false, poisoned = false,
-                  in_pass = false, objects = 0, resources = {}, doomed = {} }
+  const dev = Device { be = be, owner = owner, epoch = epoch, owns_errors = owner:gl_owns_errors(), caps = caps,
+                       description = description, backend = backend, es = es, closed = false, poisoned = false,
+                       in_pass = false, objects = 0, resources = {}, doomed = {} }
+  be_attach(be, dev)
+  return dev
 end
 
 --- Whether the device can be used: not closed, not poisoned, and its epoch is still the
@@ -81,19 +83,72 @@ local function Device:enter(op: string): integer
 end
 
 -- Deletes the objects that waited for the context. The caller holds it, in this epoch.
-local function Device:flush()
+local function Device:release_doomed()
   const doomed = self.doomed
-  for i = #doomed, 1, -1 do
-    const res = doomed[i]
-    doomed[i] = nil
-    be_delete(self.be, res.kind, res.handle)
+  for j = #doomed, 1, -1 do
+    const dead = doomed[j]
+    doomed[j] = nil
+    be_release(self.be, dead.handle)
   end
 end
 
--- Deletes (live epoch) or forgets (dead epoch) one object; never raises.
-local function discard_quietly(be: Backend, res: Resource, live: boolean)
-  if live then be_delete(be, res.kind, res.handle) else be_release(be, res.handle) end
+local function Device:flush()
+  const doomed = self.doomed
+  while #doomed > 0 do
+    const idx = #doomed
+    const res = doomed[idx]
+    if self.owner:gl_epoch() ~= self.epoch then
+      self:release_doomed()
+      fail("gpu.lost", "flush: the GL context was lost during cleanup")
+    end
+    do
+      be_delete(self.be, res.kind, res.handle)
+    catch
+      if self.owner:gl_epoch() ~= self.epoch then
+        self:release_doomed()
+        fail("gpu.lost", "flush: the GL context was lost during cleanup")
+      end
+      raise
+    end
+    doomed[idx] = nil
+  end
+end
+
+-- Tries to delete `res` (live) or forget it (dead); never raises. Returns true when `res` is
+-- gone (deleted, or forgotten because the epoch ended), false when a live delete threw and
+-- `res` still owns its handle.
+local function Device:try_delete(res: Resource, live: boolean): (boolean, value)
+  if not live or self.owner:gl_epoch() ~= self.epoch then
+    be_release(self.be, res.handle)
+    return true, nil
+  end
+  be_delete(self.be, res.kind, res.handle)
+  return true, nil
 catch
+  if self.owner:gl_epoch() ~= self.epoch then
+    be_release(self.be, res.handle)
+    return true, nil
+  end
+  return false, error
+end
+
+-- Best-effort drain of `self.doomed` without raising; any entry whose live delete failed
+-- stays in `self.doomed` so a later flush or close can retry or release it.
+local function Device:drain_quietly(live: boolean): value
+  const doomed = self.doomed
+  local write = 1
+  local first_err: value = nil
+  for i = 1, #doomed do
+    const res = doomed[i]
+    doomed[i] = nil
+    const done, err = self:try_delete(res, live)
+    if not done then
+      doomed[write] = res
+      write = write + 1
+      if first_err == nil then first_err = err end
+    end
+  end
+  return first_err
 end
 
 local function reset_quietly(be: Backend)
@@ -105,21 +160,51 @@ end
 -- the bindings it may have left are reset), forgotten otherwise.
 local function Device:rollback(staged: {Resource})
   const live = self.owner:gl_epoch() == self.epoch
-  for i = #staged, 1, -1 do discard_quietly(self.be, staged[i], live) end
-  if live then reset_quietly(self.be) end
+  for i = #staged, 1, -1 do
+    const res = staged[i]
+    const done, _ = self:try_delete(res, live)
+    if not done then self.doomed[#self.doomed + 1] = res end
+  end
+  if live and self.owner:gl_epoch() == self.epoch then reset_quietly(self.be) end
 end
 
--- Stages a new object for the factory under way (`staged` is rolled back if it fails).
-local function Device:make(staged: {Resource}, kind: integer, h: Handle?, op: string): Resource
+-- Stages a newly created handle for the factory under way (`staged` is rolled back if it fails).
+local function Device:stage(staged: {Resource}, kind: integer, h: Handle?, op: string): Resource
   if h == nil then
-    if self.owner:gl_epoch() ~= self.epoch then
+    if self.owner:gl_epoch() ~= self.epoch or be_is_lost(self.be) then
       raise new_error("gpu.lost", op .. ": the GL context was lost during the call")
     end
     raise new_error("gpu.gl_error", op .. ": the GL implementation made no object")
   end
+  local staged_ok = false
+  defer if not staged_ok then
+    if self.owner:gl_epoch() == self.epoch then
+      be_delete(self.be, kind, h)
+    else
+      be_release(self.be, h)
+    end
+  catch
+    if self.owner:gl_epoch() ~= self.epoch then be_release(self.be, h) end
+  end
   const res = Resource { kind = kind, handle = h }
   staged[#staged + 1] = res
+  staged_ok = true
+  if be_is_lost(self.be) then
+    staged[#staged] = nil
+    be_release(self.be, h)
+    raise new_error("gpu.lost", op .. ": the WebGL2 context is lost")
+  end
   return res
+end
+
+-- Creates and stages a new object of `kind` for the factory under way.
+local function Device:make(staged: {Resource}, kind: integer, op: string): Resource
+  return self:stage(staged, kind, be_create(self.be, kind), op)
+end
+
+-- Creates and stages a new shader of `stage` for `create_shader`.
+local function Device:make_shader(staged: {Resource}, stage: integer, op: string): Resource
+  return self:stage(staged, KIND_SHADER, be_create_shader(self.be, stage), op)
 end
 
 -- On the owned error channel: clears errors left by other users before a checked call.
@@ -145,7 +230,14 @@ end
 local function Device:commit(staged: {Resource}, op: string)
   self:check_errors(op)
   self:check_epoch(op)
-  for i = 1, #staged do self.resources[staged[i]] = true end
+  local inserted = 0
+  defer if inserted < #staged then
+    for i = 1, inserted do self.resources[staged[i]] = nil end
+  end
+  for i = 1, #staged do
+    self.resources[staged[i]] = true
+    inserted = i
+  end
   self.objects = self.objects + 1
 end
 
@@ -156,32 +248,36 @@ local function Device:discard(res: Resource)
   if present == nil then return end
   self.resources[res] = nil
   if self.owner:gl_epoch() ~= self.epoch then
-    discard_quietly(self.be, res, false)
+    be_release(self.be, res.handle)
     return
   end
   if self.in_pass then
     self.doomed[#self.doomed + 1] = res
     return
   end
+  local epoch = 0
   local ticket = 0
   do
-    local epoch = 0
     epoch, ticket = self.owner:gl_acquire("gpu close")
-    if epoch ~= self.epoch then ticket = 0 end
   catch
     ticket = 0
   end
   if ticket == 0 then
-    self.doomed[#self.doomed + 1] = res
+    if self.owner:gl_epoch() ~= self.epoch then
+      be_release(self.be, res.handle)
+    else
+      self.doomed[#self.doomed + 1] = res
+    end
     return
   end
   defer self.owner:gl_release(ticket)
-  for i = #self.doomed, 1, -1 do
-    const old = self.doomed[i]
-    self.doomed[i] = nil
-    discard_quietly(self.be, old, true)
+  if epoch ~= self.epoch then
+    be_release(self.be, res.handle)
+    return
   end
-  discard_quietly(self.be, res, true)
+  self:drain_quietly(true)
+  const done, _ = self:try_delete(res, true)
+  if not done then self.doomed[#self.doomed + 1] = res end
 end
 
 -- A public record was closed.
@@ -189,19 +285,22 @@ local function Device:forget_object()
   if not self.closed then self.objects = self.objects - 1 end
 end
 
--- Every object of the device, deleted (live) or forgotten (dead); the ledger empties.
-local function Device:drop_all(live: boolean)
+-- Every object of the device, deleted (live) or forgotten (dead); any live delete that threw
+-- stays in `self.doomed` (preserving its handle) and the first error is returned.
+local function Device:drop_all(live: boolean): value
+  local first_err: value = self:drain_quietly(live)
   const all: {Resource} = {}
   for res, _ in iteration.pairs(self.resources) do all[#all + 1] = res end
   for i = 1, #all do
-    self.resources[all[i]] = nil
-    discard_quietly(self.be, all[i], live)
+    const res = all[i]
+    self.resources[res] = nil
+    const done, err = self:try_delete(res, live)
+    if not done then
+      self.doomed[#self.doomed + 1] = res
+      if first_err == nil then first_err = err end
+    end
   end
-  for i = #self.doomed, 1, -1 do
-    const res = self.doomed[i]
-    self.doomed[i] = nil
-    discard_quietly(self.be, res, live)
-  end
+  return first_err
 end
 
 --- Deletes every GL object the device made and still holds (its objects then raise
@@ -209,7 +308,7 @@ end
 -- pass the deletes happen when the pass ends. Raises the owner's busy error, leaving the
 -- device open, when another user holds the context (call it again later).
 function Device:close()
-  if self.closed then return end
+  if self.closed and #self.doomed == 0 then return end
   if self.in_pass then
     self.closed = true
     self.objects = 0
@@ -225,7 +324,8 @@ function Device:close()
   defer self.owner:gl_release(ticket)
   self.closed = true
   self.objects = 0
-  self:drop_all(epoch == self.epoch)
+  const err = self:drop_all(epoch == self.epoch)
+  if err ~= nil then raise err end
 end
 
 --- The first pending GL error of the context, clearing it (0: none). Only on an owned error

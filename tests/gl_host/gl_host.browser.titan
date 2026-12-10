@@ -218,3 +218,9 @@ end
 function context_lost(): boolean
   return yes(host("context_lost"))
 end
+
+--- "" when upload/write bindings (COPY_WRITE_BUFFER, default-VAO ELEMENT_ARRAY_BUFFER,
+-- ACTIVE_TEXTURE=0, TEXTURE_BINDING_2D[0]) are clean; else the deviations.
+function upload_state(): string
+  return text(host("upload_state"))
+end

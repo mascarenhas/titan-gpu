@@ -109,18 +109,25 @@ function uniform_block(name: string, fields: const? {UniformField}): UniformLayo
        or (f.count > 0 and f.kind ~= UNIFORM_VEC4 and f.kind ~= UNIFORM_MAT4) or not is_identifier(f.name) then
       fail("gpu.range", "uniform_block: member " .. f.name .. " is malformed (make members with gpu.field)")
     end
+    const sz = member_size(f.kind)
+    if f.count > MAX_BLOCK_SIZE // sz then
+      fail("gpu.range", "uniform_block: blocks are at most " .. MAX_BLOCK_SIZE .. " bytes")
+    end
     const align = member_align(f.kind)
     at = (at + align - 1) // align * align
+    local step = sz
+    if f.count > 0 then step = sz * f.count end
+    if step > MAX_BLOCK_SIZE - at then
+      fail("gpu.range", "uniform_block: blocks are at most " .. MAX_BLOCK_SIZE .. " bytes")
+    end
     offsets[i] = at
     copy[i] = UniformField { name = f.name, kind = f.kind, count = f.count }
+    at = at + step
     if f.count > 0 then
-      at = at + member_size(f.kind) * f.count
       glsl:write("  " .. glsl_type(f.kind) .. " " .. f.name .. "[" .. f.count .. "];\n")
     else
-      at = at + member_size(f.kind)
       glsl:write("  " .. glsl_type(f.kind) .. " " .. f.name .. ";\n")
     end
-    if at > MAX_BLOCK_SIZE then fail("gpu.range", "uniform_block: blocks are at most " .. MAX_BLOCK_SIZE .. " bytes") end
   end
   glsl:write("};\n")
   const size = round16(at)

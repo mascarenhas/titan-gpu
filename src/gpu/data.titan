@@ -139,11 +139,12 @@ function Device:create_buffer(kind: integer, byte_size: integer, dynamic: boolea
   local committed = false
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
-  const res = self:make(staged, KIND_BUFFER, be_create(self.be, KIND_BUFFER), "create_buffer")
+  const res = self:make(staged, KIND_BUFFER, "create_buffer")
   be_buffer_storage(self.be, kind, res.handle, byte_size, dynamic == true, kind == BUFFER_INDEX)
+  const out = Buffer { dev = self, res = res, kind = kind, byte_size = byte_size, max_index = 0, closed = false }
   self:commit(staged, "create_buffer")
   committed = true
-  return Buffer { dev = self, res = res, kind = kind, byte_size = byte_size, max_index = 0, closed = false }
+  return out
 end
 
 local function Buffer:check_range(op: string, offset: integer, n: integer)

@@ -342,3 +342,76 @@ function test_liveness_and_deferred_close(_: test.Context)
   end
   test.assert(dev:take_error() == 0, "a GL error is pending")
 end
+
+-- CR-A2/CR-F4: direct VertexAttribute and UniformField literals are validated at the consuming
+-- boundary without integer overflow.
+function test_raw_descriptors(_: test.Context)
+  -- Valid direct VertexAttribute literals match attr().
+  const ok_v = gpu.vertex_layout({
+    gpu.VertexAttribute { name = "pos", format = gpu.ATTR_FLOAT2, offset = -1 },
+    gpu.VertexAttribute { name = "col", format = gpu.ATTR_UBYTE4_NORM, offset = 8 },
+  })
+  test.assert(ok_v.stride == 12 and #ok_v.attributes == 2 and ok_v.attributes[1].offset == 0
+    and ok_v.attributes[2].offset == 8, "valid direct VertexAttribute literals")
+  -- Invalid direct VertexAttribute literals.
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "", format = gpu.ATTR_FLOAT2, offset = -1 } })
+  end, "empty attribute name")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = 0, offset = -1 } })
+  end, "attribute format 0")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = 7, offset = -1 } })
+  end, "attribute format 7")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT2, offset = 1 } })
+  end, "unaligned attribute offset 1")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT2, offset = 2 } })
+  end, "unaligned attribute offset 2")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT2, offset = -2 } })
+  end, "negative attribute offset -2")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT, offset = 252 } })
+  end, "attribute offset 252 exceeds 255")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT2, offset = 248 } })
+  end, "attribute extent exceeds 255")
+  s.expect("gpu.range", function ()
+    gpu.vertex_layout({ gpu.VertexAttribute { name = "a", format = gpu.ATTR_FLOAT, offset = 0x7FFFFFFFFFFFFFFF } })
+  end, "huge attribute offset")
+  -- Valid direct UniformField literals match field().
+  const ok_u = gpu.uniform_block("Direct", {
+    gpu.UniformField { name = "v", kind = gpu.UNIFORM_VEC4, count = 2 },
+  })
+  test.assert(ok_u.byte_size == 32, "valid direct UniformField literal")
+  -- Invalid direct UniformField literals (including overflow-triggering counts).
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "1bad", kind = gpu.UNIFORM_FLOAT, count = 0 } })
+  end, "invalid uniform field name")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = 9, count = 0 } })
+  end, "unknown uniform field kind")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = gpu.UNIFORM_VEC4, count = -1 } })
+  end, "negative uniform field count")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = gpu.UNIFORM_FLOAT, count = 2 } })
+  end, "float array uniform field")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = gpu.UNIFORM_MAT4, count = 257 } })
+  end, "over-limit mat4 array uniform field")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = gpu.UNIFORM_VEC4, count = 0x7FFFFFFFFFFFFFFF } })
+  end, "huge vec4 count overflow")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", { gpu.UniformField { name = "x", kind = gpu.UNIFORM_MAT4, count = 0x4000000000000000 } })
+  end, "huge mat4 count overflow")
+  s.expect("gpu.range", function ()
+    gpu.uniform_block("Bad", {
+      gpu.UniformField { name = "a", kind = gpu.UNIFORM_MAT4, count = 256 },
+      gpu.UniformField { name = "b", kind = gpu.UNIFORM_FLOAT, count = 0 },
+    })
+  end, "cumulative uniform block overflow")
+end

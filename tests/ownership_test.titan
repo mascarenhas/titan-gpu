@@ -30,6 +30,39 @@ function LossOwner:gl_owns_errors(): boolean
   return self.inner:gl_owns_errors()
 end
 
+-- Custom ContextOwner that atomically bumps its epoch inside gl_acquire (CR-A3/CR-F5).
+local record EpochFlipOwner
+  local epoch: integer
+  local next_ticket: integer
+  local active_ticket: integer
+  local flip_on_acquire: boolean
+end
+
+function EpochFlipOwner:gl_epoch(): integer
+  return self.epoch
+end
+
+function EpochFlipOwner:gl_acquire(who: string): (integer, integer)
+  if self.active_ticket ~= 0 then
+    raise gpu.Error { operation = "gpu.busy", message = who .. ": busy" }
+  end
+  if self.flip_on_acquire then
+    self.flip_on_acquire = false
+    self.epoch = self.epoch + 1
+  end
+  self.next_ticket = self.next_ticket + 1
+  self.active_ticket = self.next_ticket
+  return self.epoch, self.active_ticket
+end
+
+function EpochFlipOwner:gl_release(ticket: integer)
+  if ticket ~= 0 and ticket == self.active_ticket then self.active_ticket = 0 end
+end
+
+function EpochFlipOwner:gl_owns_errors(): boolean
+  return false
+end
+
 -- The ContextOwner ABI of HostContext (binding addendum).
 function test_host_context_abi(_: test.Context)
   const a = gpu.host_context()
@@ -296,6 +329,49 @@ function test_owned_error_channel(_: test.Context)
   buf:close()
 end
 
+-- CR-F6: read_pixels drains/checks errors on an owned channel and detects epoch loss.
+function test_read_pixels_checked(_: test.Context)
+  local _, dev = s.fresh(true)
+  const target = s.plain_target(dev, 4, 4)
+  host.make_error()
+  const px = dev:read_pixels(target)
+  test.assert(#px == 64, "read_pixels drained prior error and returned bytes")
+  host.inject_after("glReadPixels", 1, host.ERROR, host.OUT_OF_MEMORY)
+  s.expect("gpu.gl_error", function () dev:read_pixels(target) end, "read_pixels GL error")
+  dev:close()
+  -- Epoch loss during read_pixels.
+  s.retire_current()
+  host.open(s.SIZE, s.SIZE)
+  const inner = gpu.host_context(false)
+  const owner = LossOwner { inner = inner }
+  const dev2 = host.device(owner)
+  const t2 = s.plain_target(dev2, 4, 4)
+  host.inject_after("glReadPixels", 1, host.LOSE, 0)
+  s.expect("gpu.lost", function () dev2:read_pixels(t2) end, "read_pixels context loss")
+  dev2:close()
+  inner:retire()
+end
+
+-- CR-A3/CR-F5: Device:discard releases the newly acquired ticket when gl_acquire bumps the epoch.
+function test_discard_epoch_mismatch_releases_ticket(_: test.Context)
+  s.retire_current()
+  host.open(s.SIZE, s.SIZE)
+  const owner = EpochFlipOwner { epoch = 1, next_ticket = 11, active_ticket = 0, flip_on_acquire = false }
+  const dev = host.device(owner)
+  const buf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  owner.flip_on_acquire = true
+  const deletes = host.deleted()
+  buf:close()
+  test.assert(host.deleted() == deletes, "epoch mismatch during discard makes no GL delete")
+  test.assert(owner.active_ticket == 0, "epoch mismatch during discard released the new epoch's ticket")
+  const ep, tk = owner:gl_acquire("after close")
+  test.assert(ep == 2 and tk >= 1, "owner stays acquirable in the new epoch")
+  owner:gl_release(tk)
+  const calls = host.calls()
+  dev:close()
+  test.assert(host.calls() == calls, "dead device close makes no GL call")
+end
+
 -- B2: deletes that could not run wait, and always drain.
 function test_deferred_deletes_drain(_: test.Context)
   local owner, dev = s.fresh()
@@ -393,6 +469,20 @@ void main() { o = mix(texture(image, v_uv), texture(other, v_uv), 0.5) + color; 
   s.expect_pixel(px, 4, 0, 0, 10, 20, 30, 255, "uploaded under dirty unpack state")
   s.expect_pixel(px, 4, 1, 1, 200, 100, 50, 255, "written under dirty unpack state")
   s.expect_pixel(px, 4, 3, 3, 10, 20, 30, 255, "drawn under dirty state")
+  -- CR-A6: CULL_NONE pipelines still enforce CCW winding for gl_FrontFacing after dirty CW state.
+  const ff_shader = dev:create_shader(s.FULLSCREEN_VS, [[
+out vec4 o;
+void main() { o = gl_FrontFacing ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0); }
+]])
+  const ff_pipe = dev:create_pipeline { shader = ff_shader, cull = gpu.CULL_NONE }
+  host.dirty()
+  dev:pass(target, function (p)
+    p:set_pipeline(ff_pipe)
+    p:draw(0, 3)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0))
+  s.expect_pixel(dev:read_pixels(target), 4, 1, 1, 255, 0, 0, 255, "CULL_NONE CCW gl_FrontFacing after dirty CW")
+  ff_pipe:close()
+  ff_shader:close()
   -- A pass whose body raises restores the baseline too.
   host.dirty()
   s.expect("gpu.unbound", function ()

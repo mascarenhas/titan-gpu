@@ -80,6 +80,16 @@ function test_quads_sprites_and_ranges(_: test.Context)
     p:set_pipeline(pipeline)
     b:draw(p, 0, b:index_count())
   end) end, "geometry added after the upload is not drawable yet")
+  -- CR-F8: drawing a fresh batch before upload is a clean no-op.
+  const fresh_batch = batch.new(4)
+  defer fresh_batch:close()
+  const empty_target = s.plain_target(dev, 4, 4)
+  dev:pass(empty_target, function (p)
+    p:set_pipeline(pipeline)
+    p:set_texture(0, tex, nearest)
+    fresh_batch:draw(p)
+  end, gpu.rgba(0.25, 0.5, 0.75, 1.0))
+  s.expect_pixel(dev:read_pixels(empty_target), 4, 1, 1, 64, 128, 191, 255, "empty batch draw is a no-op")
 end
 
 function test_fans_light_a_lightmap(_: test.Context)

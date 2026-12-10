@@ -48,11 +48,11 @@ function Device:create_target(color: Texture, depth: boolean?, opaque: boolean?)
   local committed = false
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
-  const fbo = self:make(staged, KIND_FRAMEBUFFER, be_create(self.be, KIND_FRAMEBUFFER), "create_target")
+  const fbo = self:make(staged, KIND_FRAMEBUFFER, "create_target")
   local ds: Resource? = nil
   local ds_handle: Handle? = nil
   if with_depth then
-    const r = self:make(staged, KIND_RENDERBUFFER, be_create(self.be, KIND_RENDERBUFFER), "create_target")
+    const r = self:make(staged, KIND_RENDERBUFFER, "create_target")
     ds = r
     ds_handle = r.handle
   end
@@ -60,14 +60,15 @@ function Device:create_target(color: Texture, depth: boolean?, opaque: boolean?)
   if status ~= 0 then fail("gpu.framebuffer", strings.format("create_target: framebuffer incomplete (0x%04X)", status)) end
   const clear_now = want and not color.alpha_ready
   if clear_now then be_target_clear(self.be, fbo.handle, 0.0, 0.0, 0.0, 1.0) end
+  const out = Target { dev = self, fbo = fbo, depth_stencil = ds, color = color, width = color.width,
+                       height = color.height, opaque = want, depth = with_depth, closed = false }
   self:commit(staged, "create_target")
   committed = true
   if color.opacity == OPACITY_UNASSIGNED then
     if want then color.opacity = OPACITY_OPAQUE else color.opacity = OPACITY_PLAIN end
   end
   if clear_now then color.alpha_ready = true end
-  return Target { dev = self, fbo = fbo, depth_stencil = ds, color = color, width = color.width,
-                  height = color.height, opaque = want, depth = with_depth, closed = false }
+  return out
 end
 
 --- Whether the target can be drawn into now: not closed, its color texture not closed, and its
@@ -98,12 +99,16 @@ local function Device:check_target(target: Target, op: string)
   if target.color.closed then fail("gpu.closed", op .. ": the target's color texture was closed") end
 end
 
---- The target's pixels as straight RGBA bytes, rows top to bottom (tests, snapshots). Not
+--- The target's pixels as stored RGBA8 bytes, rows top to bottom (tests, snapshots). Not
 -- inside a pass. In the browser the page must compose the capture grant.
 function Device:read_pixels(target: Target): string
   self:check_target(target, "read_pixels")
   const ticket = self:enter("read_pixels")
   defer self.owner:gl_release(ticket)
   self:flush()
-  return be_read_pixels(self.be, target.fbo.handle, target.width, target.height)
+  self:drain_errors()
+  const pixels = be_read_pixels(self.be, target.fbo.handle, target.width, target.height)
+  self:check_errors("read_pixels")
+  self:check_epoch("read_pixels")
+  return pixels
 end

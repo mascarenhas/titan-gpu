@@ -141,19 +141,20 @@ function Device:create_pipeline(shader: Shader, vertices: VertexLayout?, instanc
   local committed = false
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
-  const program = self:make(staged, KIND_PROGRAM, be_create(self.be, KIND_PROGRAM), "create_pipeline")
+  const program = self:make(staged, KIND_PROGRAM, "create_pipeline")
   const log? = be_program_link(self.be, program.handle, shader.vs.handle, shader.fs.handle, names)
   if log ~= nil then fail("gpu.shader", "create_pipeline: the program did not link:\n" .. log) end
   const order = check_program(self.be, program.handle, names, frozen_blocks, frozen_units)
   be_program_bind(self.be, program.handle, order, frozen_units)
-  const vao = self:make(staged, KIND_VERTEX_ARRAY, be_create(self.be, KIND_VERTEX_ARRAY), "create_pipeline")
+  const vao = self:make(staged, KIND_VERTEX_ARRAY, "create_pipeline")
+  const out = Pipeline { dev = self, program = program, vao = vao, vertices = vertices, instances = instances,
+                         blocks = frozen_blocks, samplers = frozen_units, blend = blend or BLEND_OPAQUE,
+                         depth_test = depth_test == true, depth_write = depth_write == true, depth_compare = compare,
+                         cull = faces, topology = mode, stencil = stencil, color_write = color_write ~= false,
+                         closed = false }
   self:commit(staged, "create_pipeline")
   committed = true
-  return Pipeline { dev = self, program = program, vao = vao, vertices = vertices, instances = instances,
-                    blocks = frozen_blocks, samplers = frozen_units, blend = blend or BLEND_OPAQUE,
-                    depth_test = depth_test == true, depth_write = depth_write == true, depth_compare = compare,
-                    cull = faces, topology = mode, stencil = stencil, color_write = color_write ~= false,
-                    closed = false }
+  return out
 end
 
 --- Whether `close` ran (or the device was closed).

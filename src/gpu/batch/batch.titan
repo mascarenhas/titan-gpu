@@ -333,9 +333,7 @@ function Batch:draw(pass: gpu.Pass, first: integer?, count: integer?)
   const vbuf? = self.vbuf
   const ibuf? = self.ibuf
   const ubuf? = self.ubuf
-  if vbuf == nil then raise gpu.Error { operation = "gpu.unbound", message = "Batch:draw: nothing was uploaded" } end
-  if ibuf == nil then raise gpu.Error { operation = "gpu.unbound", message = "Batch:draw: nothing was uploaded" } end
-  if ubuf == nil then raise gpu.Error { operation = "gpu.unbound", message = "Batch:draw: nothing was uploaded" } end
+  if vbuf == nil or ibuf == nil or ubuf == nil then return end
   pass:set_vertices(vbuf)
   pass:set_indices(ibuf)
   pass:set_uniforms(0, ubuf)

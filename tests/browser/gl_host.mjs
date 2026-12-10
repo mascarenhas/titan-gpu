@@ -214,7 +214,7 @@ export function install(width = 64, height = 64) {
     call("enable", gl.BLEND); call("blendFuncSeparate", gl.ZERO, gl.ZERO, gl.ZERO, gl.ZERO);
     call("blendEquationSeparate", gl.MIN, gl.MIN);
     call("enable", gl.DEPTH_TEST); call("depthFunc", gl.NEVER);
-    call("enable", gl.CULL_FACE); call("cullFace", gl.FRONT_AND_BACK);
+    call("enable", gl.CULL_FACE); call("cullFace", gl.FRONT_AND_BACK); call("frontFace", gl.CW);
     call("enable", gl.STENCIL_TEST); call("stencilFunc", gl.NEVER, 1, 0xFF);
     call("enable", gl.RASTERIZER_DISCARD);
     call("enable", gl.SAMPLE_COVERAGE);
@@ -295,6 +295,22 @@ export function install(width = 64, height = 64) {
     return out.join("");
   };
 
+  const uploadState = () => {
+    const out = [];
+    const checkNull = (what, pname) => {
+      if (call("getParameter", pname) !== null) out.push(`${what}=object (want 0); `);
+    };
+    checkNull("COPY_WRITE_BUFFER", gl.COPY_WRITE_BUFFER_BINDING);
+    checkNull("VERTEX_ARRAY_BINDING", gl.VERTEX_ARRAY_BINDING);
+    checkNull("ELEMENT_ARRAY_BUFFER", gl.ELEMENT_ARRAY_BUFFER_BINDING);
+    const unit = call("getParameter", gl.ACTIVE_TEXTURE) - gl.TEXTURE0;
+    if (unit !== 0) out.push(`ACTIVE_TEXTURE=${unit} (want 0); `);
+    call("activeTexture", gl.TEXTURE0);
+    checkNull("TEXTURE_BINDING_2D[0]", gl.TEXTURE_BINDING_2D);
+    if (unit !== 0) call("activeTexture", gl.TEXTURE0 + unit);
+    return out.join("");
+  };
+
   const pixel = (x, y) => {
     const px = new Uint8Array(4);
     call("bindBuffer", gl.PIXEL_PACK_BUFFER, null);
@@ -342,6 +358,7 @@ export function install(width = 64, height = 64) {
     dirty,
     bind_framebuffer: own => { call("bindFramebuffer", gl.FRAMEBUFFER, own ? hostObjects().fbo : null); return own ? 1 : 0; },
     check_baseline: checkBaseline,
+    upload_state: uploadState,
     pixel,
     live: () => live.size,
     lose_context: () => { loseExt.loseContext(); },

@@ -16,6 +16,8 @@
 --   be_create_shader(be, stage): Handle?
 --   be_delete(be, kind, h)            deletes one object
 --   be_release(be, h)                 forgets one object of a dead context (no GL call)
+--   be_attach(be, dev)                links the Backend to its Device (for epoch/poison state)
+--   be_is_lost(be): boolean           whether the context reports itself lost (browser only)
 --   be_reset(be)                      rebinds framebuffer, renderbuffer, texture unit 0, copy
 --                                     buffer and program to 0 (after a failed factory)
 --   be_error(be): integer             one glGetError (owned error channel only)
@@ -121,6 +123,13 @@ local function be_delete(be: Backend, kind: integer, h: Handle)
 end
 
 local function be_release(_be: Backend, _h: Handle)
+end
+
+local function be_attach(_be: Backend, _dev: Device)
+end
+
+local function be_is_lost(_be: Backend): boolean
+  return false
 end
 
 local function be_reset(be: Backend)

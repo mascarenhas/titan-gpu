@@ -1,0 +1,249 @@
+-- CR-F2: standalone host (`cui.hud` + `gpu.cui` `Viewport` + `screen_pass`) rendering into a
+-- non-zero host framebuffer on surfaceless Mesa EGL (both OpenGL 3.3 core and OpenGL ES 3.0).
+-- Verifies that offscreen Viewport passes leave FBO 0 bound and that rebinding the host FBO
+-- before `Hud:render()` composites both the host scene and the Viewport into the host FBO with
+-- zero GL errors and nothing leaked into FBO 0.
+foreign import "dlfcn.h"
+foreign import "gpu/gl.h"
+
+local cui = import "cui"
+local hud = import "cui.hud"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local os = import "os"
+local strings = import "string"
+local test = import "test"
+
+local const W: integer = 320
+local const H: integer = 200
+
+local const EGL_PLATFORM_SURFACELESS_MESA: integer = 0x31DD
+local const EGL_NONE: integer = 0x3038
+local const EGL_SURFACE_TYPE: integer = 0x3033
+local const EGL_PBUFFER_BIT: integer = 0x0001
+local const EGL_RENDERABLE_TYPE: integer = 0x3040
+local const EGL_OPENGL_BIT: integer = 0x0008
+local const EGL_OPENGL_ES3_BIT: integer = 0x0040
+local const EGL_OPENGL_ES_API: integer = 0x30A0
+local const EGL_OPENGL_API: integer = 0x30A2
+local const EGL_RED_SIZE: integer = 0x3024
+local const EGL_GREEN_SIZE: integer = 0x3023
+local const EGL_BLUE_SIZE: integer = 0x3022
+local const EGL_ALPHA_SIZE: integer = 0x3021
+local const EGL_WIDTH: integer = 0x3057
+local const EGL_HEIGHT: integer = 0x3056
+local const EGL_CONTEXT_MAJOR_VERSION: integer = 0x3098
+local const EGL_CONTEXT_MINOR_VERSION: integer = 0x30FB
+local const EGL_CONTEXT_OPENGL_PROFILE_MASK: integer = 0x30FD
+local const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: integer = 0x0001
+
+local const GL_TEXTURE_2D: integer = 0x0DE1
+local const GL_RGBA8: integer = 0x8058
+local const GL_RGBA: integer = 0x1908
+local const GL_UNSIGNED_BYTE: integer = 0x1401
+local const GL_FRAMEBUFFER: integer = 0x8D40
+local const GL_COLOR_ATTACHMENT0: integer = 0x8CE0
+local const GL_FRAMEBUFFER_COMPLETE: integer = 0x8CD5
+local const GL_DRAW_FRAMEBUFFER_BINDING: integer = 0x8CA6
+local const GL_COLOR_BUFFER_BIT: integer = 0x4000
+local const GL_PIXEL_PACK_BUFFER: integer = 0x88EB
+local const GL_PACK_ALIGNMENT: integer = 0x0D05
+local const GL_PACK_ROW_LENGTH: integer = 0x0D02
+local const GL_PACK_SKIP_ROWS: integer = 0x0D03
+local const GL_PACK_SKIP_PIXELS: integer = 0x0D04
+local const GL_SCISSOR_TEST: integer = 0x0C11
+
+local function read_pixel_bottom(gl: owned *gpu_gl, x: integer, y: integer): (integer, integer, integer, integer)
+  const px: owned unsigned char[] = foreign unsigned char.new_array(4)
+  gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+  gl.PixelStorei(GL_PACK_ALIGNMENT, 1)
+  gl.PixelStorei(GL_PACK_ROW_LENGTH, 0)
+  gl.PixelStorei(GL_PACK_SKIP_ROWS, 0)
+  gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0)
+  gl.ReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px)
+  const r: integer = px[0]
+  const g: integer = px[1]
+  const b: integer = px[2]
+  const a: integer = px[3]
+  return r, g, b, a
+end
+
+local function assert_rgba(label: string, r: integer, g: integer, b: integer, a: integer,
+                           er: integer, eg: integer, eb: integer, ea: integer)
+  test.assert(r == er and g == eg and b == eb and a == ea,
+    strings.format("%s: got (%d,%d,%d,%d), expected (%d,%d,%d,%d)", label, r, g, b, a, er, eg, eb, ea))
+end
+
+local function fail_or_skip(why: string)
+  if os.getenv("GPU_CUI_ALLOW_NO_GL") == "1" then test.skip(why) end
+  raise "hud_fbo_test: " .. why
+end
+
+local function run_hud_fbo(gles: boolean)
+  const label = gles and "ES3" or "Core33"
+  const egl = ffi.dlopen("libEGL.so.1", ffi.RTLD_NOW | ffi.RTLD_LOCAL)
+  if egl == nil then
+    fail_or_skip("no libEGL.so.1 for " .. label)
+    return
+  end
+  defer ffi.dlclose(egl)
+  const get_platform = ffi.dlsym(egl, "eglGetPlatformDisplay") as foreign function (unsigned int, *void, const *long): *void
+  const initialize = ffi.dlsym(egl, "eglInitialize") as foreign function (*void, *int, *int): unsigned int
+  const bind_api = ffi.dlsym(egl, "eglBindAPI") as foreign function (unsigned int): unsigned int
+  const choose_config = ffi.dlsym(egl, "eglChooseConfig") as foreign function (*void, const *int, *(*void), int, *int): unsigned int
+  const create_context = ffi.dlsym(egl, "eglCreateContext") as foreign function (*void, *void, *void, const *int): *void
+  const create_pbuffer = ffi.dlsym(egl, "eglCreatePbufferSurface") as foreign function (*void, *void, const *int): *void
+  const make_current = ffi.dlsym(egl, "eglMakeCurrent") as foreign function (*void, *void, *void, *void): unsigned int
+  const destroy_context = ffi.dlsym(egl, "eglDestroyContext") as foreign function (*void, *void): unsigned int
+  const destroy_surface = ffi.dlsym(egl, "eglDestroySurface") as foreign function (*void, *void): unsigned int
+  const get_proc = ffi.dlsym(egl, "eglGetProcAddress") as foreign function (const *char): *void
+  if get_platform == nil or initialize == nil or bind_api == nil or choose_config == nil
+     or create_context == nil or create_pbuffer == nil or make_current == nil or get_proc == nil then
+    fail_or_skip("incomplete libEGL symbols for " .. label)
+    return
+  end
+  const dpy = get_platform(EGL_PLATFORM_SURFACELESS_MESA, nil, nil)
+  local maj: foreign int = 0
+  local min: foreign int = 0
+  if dpy == nil or initialize(dpy, maj, min) == 0 then
+    fail_or_skip("surfaceless EGL did not initialize for " .. label)
+    return
+  end
+  bind_api(gles and EGL_OPENGL_ES_API or EGL_OPENGL_API)
+  const cfg_attrs: owned int[] = foreign int.new_array(13)
+  cfg_attrs[0] = EGL_SURFACE_TYPE; cfg_attrs[1] = EGL_PBUFFER_BIT
+  cfg_attrs[2] = EGL_RENDERABLE_TYPE; cfg_attrs[3] = gles and EGL_OPENGL_ES3_BIT or EGL_OPENGL_BIT
+  cfg_attrs[4] = EGL_RED_SIZE; cfg_attrs[5] = 8
+  cfg_attrs[6] = EGL_GREEN_SIZE; cfg_attrs[7] = 8
+  cfg_attrs[8] = EGL_BLUE_SIZE; cfg_attrs[9] = 8
+  cfg_attrs[10] = EGL_ALPHA_SIZE; cfg_attrs[11] = 8
+  cfg_attrs[12] = EGL_NONE
+  local cfg: foreign *void = nil
+  local ncfg: foreign int = 0
+  if choose_config(dpy, cfg_attrs, cfg, 1, ncfg) == 0 or ncfg < 1 then
+    fail_or_skip("no EGL config for " .. label)
+    return
+  end
+  const ctx_attrs: owned int[] = foreign int.new_array(7)
+  if gles then
+    ctx_attrs[0] = EGL_CONTEXT_MAJOR_VERSION; ctx_attrs[1] = 3
+    ctx_attrs[2] = EGL_CONTEXT_MINOR_VERSION; ctx_attrs[3] = 0
+    ctx_attrs[4] = EGL_NONE
+  else
+    ctx_attrs[0] = EGL_CONTEXT_MAJOR_VERSION; ctx_attrs[1] = 3
+    ctx_attrs[2] = EGL_CONTEXT_MINOR_VERSION; ctx_attrs[3] = 3
+    ctx_attrs[4] = EGL_CONTEXT_OPENGL_PROFILE_MASK; ctx_attrs[5] = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT
+    ctx_attrs[6] = EGL_NONE
+  end
+  const ctx = create_context(dpy, cfg, nil, ctx_attrs)
+  if ctx == nil then
+    fail_or_skip("no EGL context for " .. label)
+    return
+  end
+  defer destroy_context(dpy, ctx)
+  const pb_attrs: owned int[] = foreign int.new_array(5)
+  pb_attrs[0] = EGL_WIDTH; pb_attrs[1] = W
+  pb_attrs[2] = EGL_HEIGHT; pb_attrs[3] = H
+  pb_attrs[4] = EGL_NONE
+  const surf = create_pbuffer(dpy, cfg, pb_attrs)
+  if surf == nil then
+    fail_or_skip("no EGL pbuffer for " .. label)
+    return
+  end
+  defer destroy_surface(dpy, surf)
+  if make_current(dpy, surf, surf, ctx) == 0 then
+    fail_or_skip("eglMakeCurrent failed for " .. label)
+    return
+  end
+  defer make_current(dpy, nil, nil, nil)
+
+  const gl: owned *gpu_gl = foreign gpu_gl.new()
+  const missing = ffi.gpu_gl_load(gl, get_proc)
+  test.assert(missing == nil, label .. ": gpu_gl_load failed")
+
+  -- Clear default FBO 0 to transparent black so we can detect any leak into FBO 0.
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  gl.Disable(GL_SCISSOR_TEST)
+  gl.ClearColor(0.0, 0.0, 0.0, 0.0)
+  gl.Clear(GL_COLOR_BUFFER_BIT)
+
+  -- Create a non-zero host framebuffer with an RGBA8 color texture.
+  const host_tex: integer = ffi.gpu_gl_gen(gl, ffi.GPU_GL_TEXTURE)
+  test.assert(host_tex ~= 0, label .. ": host texture")
+  defer ffi.gpu_gl_delete(gl, ffi.GPU_GL_TEXTURE, host_tex)
+  gl.BindTexture(GL_TEXTURE_2D, host_tex)
+  gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil)
+  gl.BindTexture(GL_TEXTURE_2D, 0)
+  const host_fbo: integer = ffi.gpu_gl_gen(gl, ffi.GPU_GL_FRAMEBUFFER)
+  test.assert(host_fbo ~= 0, label .. ": host FBO is non-zero")
+  defer ffi.gpu_gl_delete(gl, ffi.GPU_GL_FRAMEBUFFER, host_fbo)
+  gl.BindFramebuffer(GL_FRAMEBUFFER, host_fbo)
+  gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, host_tex, 0)
+  const status: integer = gl.CheckFramebufferStatus(GL_FRAMEBUFFER)
+  test.assert(status == GL_FRAMEBUFFER_COMPLETE, label .. ": host FBO complete")
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+
+  const h = hud.attach(get_proc, cui.THEME_DARK)
+  defer h:close()
+  const host = gcui.attach(h:ui())
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+
+  local renders = 0
+  for _ = 1, 4 do
+    const dev? = host:device()
+    test.assert(dev ~= nil, label .. ": Hud context gives a gpu.Device")
+    if dev == nil then return end
+    -- Host binds its non-zero framebuffer and draws a blue scene with screen_pass.
+    gl.BindFramebuffer(GL_FRAMEBUFFER, host_fbo)
+    dev:screen_pass(W, H, function (_: gpu.Pass) end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
+    const after_scene: integer = ffi.gpu_gl_integer(gl, GL_DRAW_FRAMEBUFFER_BINDING)
+    test.assert(after_scene == host_fbo, label .. ": screen_pass preserved host FBO")
+    -- Build Hud frame with a gpu.cui Viewport (offscreen pass leaves FBO 0 bound).
+    h:begin_frame(W * 1.0, H * 1.0, 1.0, 1.0 / 60.0)
+    const ui = h:ui()
+    view:show { ui = ui, id = "view", width = cui.px(160.0), height = cui.px(100.0),
+      render = function (target: gpu.Target)
+        renders = renders + 1
+        dev:pass(target, function (_: gpu.Pass) end, gpu.rgba(0.0, 1.0, 0.0, 1.0))
+      end }
+    h:end_frame()
+    if renders > 0 then
+      const after_view: integer = ffi.gpu_gl_integer(gl, GL_DRAW_FRAMEBUFFER_BINDING)
+      test.assert(after_view == 0, label .. ": offscreen viewport pass left FBO 0 bound")
+    end
+    -- Rebind the host's non-zero FBO before Hud:render() per the host contract.
+    gl.BindFramebuffer(GL_FRAMEBUFFER, host_fbo)
+    h:render()
+  end
+  test.assert(renders == 3, label .. ": viewport rendered on frames 2..4, got " .. renders)
+
+  -- Verify host FBO holds green inside the top-left 160x100 viewport and blue outside.
+  gl.BindFramebuffer(GL_FRAMEBUFFER, host_fbo)
+  const vr, vg, vb, va = read_pixel_bottom(gl, 40, H - 1 - 40)
+  assert_rgba(label .. " host FBO inside viewport", vr, vg, vb, va, 0, 255, 0, 255)
+  const sr, sg, sb, sa = read_pixel_bottom(gl, 280, H - 1 - 160)
+  assert_rgba(label .. " host FBO outside viewport", sr, sg, sb, sa, 0, 0, 255, 255)
+
+  -- Verify default FBO 0 remained untouched.
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0)
+  const zr, zg, zb, za = read_pixel_bottom(gl, 40, H - 1 - 40)
+  assert_rgba(label .. " default FBO 0 untouched", zr, zg, zb, za, 0, 0, 0, 0)
+
+  const err_before: integer = gl.GetError()
+  test.assert(err_before == 0, strings.format("%s: GL error 0x%04X after render", label, err_before))
+  view:close()
+  host:close()
+  h:close()
+  const err_after: integer = gl.GetError()
+  test.assert(err_after == 0, strings.format("%s: GL error 0x%04X after close", label, err_after))
+end
+
+function test_hud_nonzero_fbo_core(_: test.Context)
+  run_hud_fbo(false)
+end
+
+function test_hud_nonzero_fbo_es(_: test.Context)
+  run_hud_fbo(true)
+end

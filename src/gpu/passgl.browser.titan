@@ -62,11 +62,11 @@ local function be_set_pipeline(be: Backend, p: Pipeline, opaque: boolean, stenci
     gl:invoke("disable", e(GL_DEPTH_TEST))
   end
   gl:invoke("depthMask", flag(p.depth_write))
+  gl:invoke("frontFace", e(GL_CCW))
   if p.cull == CULL_NONE then
     gl:invoke("disable", e(GL_CULL_FACE))
   else
     gl:invoke("enable", e(GL_CULL_FACE))
-    gl:invoke("frontFace", e(GL_CCW))
     if p.cull == CULL_FRONT then gl:invoke("cullFace", e(GL_FRONT)) else gl:invoke("cullFace", e(GL_BACK)) end
   end
   const s? = p.stencil

@@ -216,3 +216,121 @@ function test_context_loss_and_restore(_: test.Context)
   fresh:close()
   test.assert(handles(fresh) == 0, "the new device closed its handles")
 end
+
+-- CR-A4(a): throwing isContextLost right after createBuffer / createShader rolls back both the
+-- WebGL object and its BrowserHandle without leaking.
+function test_is_context_lost_throw_rolls_back(_: test.Context)
+  local _, dev = s.fresh(true)
+  const live = host.live_objects()
+  const before_h = handles(dev)
+  const before_obj = dev:live_objects()
+  host.throw_on("glIsContextLost", 1)
+  s.expect("gpu.gl_error", function () dev:create_buffer(gpu.BUFFER_VERTEX, 16) end,
+           "isContextLost throws after createBuffer")
+  test.assert(host.live_objects() == live, "createBuffer object rolled back: " .. (host.live_objects() - live))
+  test.assert(handles(dev) == before_h, "createBuffer handle rolled back: " .. (handles(dev) - before_h))
+  test.assert(dev:live_objects() == before_obj and dev:is_live(), "device unaffected after createBuffer rollback")
+  host.throw_on("glIsContextLost", 1)
+  s.expect("gpu.gl_error", function () dev:create_shader(s.FULLSCREEN_VS, s.PAINT_FS) end,
+           "isContextLost throws after createShader")
+  test.assert(host.live_objects() == live, "createShader object rolled back: " .. (host.live_objects() - live))
+  test.assert(handles(dev) == before_h, "createShader handle rolled back: " .. (handles(dev) - before_h))
+  test.assert(dev:live_objects() == before_obj and dev:is_live(), "device unaffected after createShader rollback")
+  dev:close()
+  test.assert(handles(dev) == 0 and host.live_objects() == live, "clean close")
+end
+
+-- CR-A4(b): failed delete* on a live epoch retains the resource and handle in doomed for retry
+-- or dead-epoch release, and propagates flush / close errors cleanly.
+function test_failed_deferred_delete_recovers(_: test.Context)
+  local owner, dev = s.fresh(true)
+  const live = host.live_objects()
+  -- Deferred delete throwing inside flush().
+  const b1 = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  const _, tk = owner:gl_acquire("host")
+  b1:close()
+  owner:gl_release(tk)
+  test.assert(handles(dev) == 1 and host.live_objects() == live + 1, "b1 queued in doomed")
+  host.throw_on("glDeleteBuffers", 1)
+  s.expect("gpu.gl_error", function () dev:take_error() end, "flush propagates deleteBuffer throw")
+  test.assert(handles(dev) == 1 and host.live_objects() == live + 1, "failed flush kept handle and object for retry")
+  test.assert(dev:take_error() == 0, "next flush retries and succeeds")
+  test.assert(handles(dev) == 0 and host.live_objects() == live, "retry deleted object and closed handle")
+  -- Direct close (Device:discard) throwing on a live epoch: never raises, queues for retry.
+  const b2 = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  host.throw_on("glDeleteBuffers", 1)
+  b2:close()
+  test.assert(handles(dev) == 1 and host.live_objects() == live + 1, "failed direct close retained handle in doomed")
+  test.assert(dev:take_error() == 0, "next section drains failed direct close")
+  test.assert(handles(dev) == 0 and host.live_objects() == live, "drained failed direct close cleanly")
+  -- Device:close throwing on a live delete propagates and can be retried.
+  const _ = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  host.throw_on("glDeleteBuffers", 1)
+  s.expect("gpu.gl_error", function () dev:close() end, "Device:close propagates live delete throw")
+  test.assert(handles(dev) == 1 and host.live_objects() == live + 1, "failed Device:close retained handle")
+  dev:close()
+  test.assert(handles(dev) == 0 and host.live_objects() == live, "retried Device:close deleted object and closed handle")
+  -- If the epoch dies after a failed live delete, Device:close releases CPU handle with 0 GL calls.
+  const dev2 = host.device(owner)
+  const b4 = dev2:create_buffer(gpu.BUFFER_VERTEX, 16)
+  host.throw_on("glDeleteBuffers", 1)
+  b4:close()
+  test.assert(handles(dev2) == 1, "b4 retained in doomed")
+  owner:retire()
+  const calls = host.calls()
+  dev2:close()
+  test.assert(host.calls() == calls and handles(dev2) == 0, "dead epoch close releases stranded handle with 0 GL calls")
+end
+
+-- CR-A5: mid-bind exception on an unused nonzero texture unit and throwing uploads restore
+-- bindings cleanly (poisoning if cleanup itself fails on a live epoch).
+function test_partial_bind_and_upload_cleanup(_: test.Context)
+  local _, dev = s.fresh(true)
+  const shader = dev:create_shader(s.FULLSCREEN_VS, [[
+uniform sampler2D a;
+uniform sampler2D b;
+in vec2 v_uv;
+out vec4 o;
+void main() { o = texture(a, v_uv) + texture(b, v_uv); }
+]])
+  const pipe = dev:create_pipeline { shader = shader, samplers = { "a", "b" } }
+  const tex = dev:create_texture(2, 2, s.texels(4, 10, 20, 30, 255))
+  const smp = dev:create_sampler(gpu.FILTER_NEAREST)
+  const target = s.plain_target(dev, 4, 4)
+  -- Throw inside bindSampler on previously unused nonzero unit 1: end_pass must still clean unit 1.
+  s.expect("gpu.gl_error", function ()
+    dev:pass(target, function (p)
+      p:set_pipeline(pipe)
+      host.throw_on("glBindSampler", 1)
+      p:set_texture(1, tex, smp)
+    end)
+  end, "bindSampler throws on nonzero unit")
+  const state = host.check_baseline(2, 0, 0)
+  test.assert(state == "", "baseline after throwing set_texture on unit 1: " .. state)
+  test.assert(dev:is_live(), "device stays live after clean pass unwind")
+  -- Throwing vertex buffer upload unbinds COPY_WRITE_BUFFER.
+  const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  host.throw_on("glBufferSubData", 1)
+  s.expect("gpu.gl_error", function () vbuf:write(0, strings.rep("a", 16)) end, "vertex bufferSubData throws")
+  test.assert(host.upload_state() == "", "after throwing vertex write: " .. host.upload_state())
+  test.assert(dev:is_live(), "device stays live after vertex write cleanup")
+  -- Throwing index buffer upload unbinds default-VAO ELEMENT_ARRAY_BUFFER.
+  const ibuf = dev:create_buffer(gpu.BUFFER_INDEX, 12)
+  const idx = gpu.indices(3)
+  idx:set3(0, 0, 1, 2)
+  host.throw_on("glBufferSubData", 1)
+  s.expect("gpu.gl_error", function () ibuf:write_indices(0, idx) end, "index bufferSubData throws")
+  test.assert(host.upload_state() == "", "after throwing index write: " .. host.upload_state())
+  test.assert(dev:is_live(), "device stays live after index write cleanup")
+  -- Throwing texture sub-upload unbinds TEXTURE_2D on unit 0.
+  host.throw_on("glTexSubImage2D", 1)
+  s.expect("gpu.gl_error", function () tex:write(0, 0, 2, 2, s.texels(4, 1, 2, 3, 4)) end, "texSubImage2D throws")
+  test.assert(host.upload_state() == "", "after throwing texture write: " .. host.upload_state())
+  test.assert(dev:is_live(), "device stays live after texture write cleanup")
+  -- Cleanup failure after a successful upload poisons the device.
+  host.throw_on("glBindBuffer", 2)
+  s.expect("gpu.poisoned", function () vbuf:write(0, strings.rep("b", 16)) end, "cleanup failure poisons device")
+  test.assert(not dev:is_live(), "device poisoned when upload unbind fails on live epoch")
+  dev:close()
+  test.assert(handles(dev) == 0, "closed poisoned device cleanly")
+end

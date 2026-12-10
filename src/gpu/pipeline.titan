@@ -90,13 +90,21 @@ function vertex_layout(attributes: const? {VertexAttribute}, stride: integer?): 
   local extent = 0
   for i = 1, #attributes do
     const a = attributes[i]
+    if #a.name == 0 then fail("gpu.range", "vertex_layout: the attribute name is empty") end
+    if a.format < ATTR_FLOAT or a.format > ATTR_UBYTE4_NORM then
+      fail("gpu.range", "vertex_layout: unknown format for attribute " .. a.name)
+    end
+    if a.offset < -1 or a.offset > MAX_STRIDE - 4 or (a.offset >= 0 and a.offset % 4 ~= 0) then
+      fail("gpu.range", "vertex_layout: attribute " .. a.name .. " has an invalid offset")
+    end
     for j = 1, i - 1 do
       if attributes[j].name == a.name then fail("gpu.range", "vertex_layout: two attributes named " .. a.name) end
     end
     local off = a.offset
-    if off < 0 then off = at end
-    const finish = off + attr_size(a.format)
-    if finish > MAX_STRIDE then fail("gpu.range", "vertex_layout: the attributes exceed 255 bytes") end
+    if off == -1 then off = at end
+    const sz = attr_size(a.format)
+    if sz > MAX_STRIDE - off then fail("gpu.range", "vertex_layout: the attributes exceed 255 bytes") end
+    const finish = off + sz
     out[#out + 1] = VertexAttribute { name = a.name, format = a.format, offset = off }
     at = finish
     if finish > extent then extent = finish end
@@ -148,15 +156,16 @@ function Device:create_shader(vertex: string, fragment: string): Shader
   defer if not committed then self:rollback(staged) end
   self:drain_errors()
   const header = shader_header(self.es)
-  const vs = self:make(staged, KIND_SHADER, be_create_shader(self.be, STAGE_VERTEX), "create_shader")
+  const vs = self:make_shader(staged, STAGE_VERTEX, "create_shader")
   const vlog? = be_shader_compile(self.be, vs.handle, header .. vertex)
   if vlog ~= nil then fail("gpu.shader", "create_shader: the vertex stage did not compile:\n" .. vlog) end
-  const fs = self:make(staged, KIND_SHADER, be_create_shader(self.be, STAGE_FRAGMENT), "create_shader")
+  const fs = self:make_shader(staged, STAGE_FRAGMENT, "create_shader")
   const flog? = be_shader_compile(self.be, fs.handle, header .. fragment)
   if flog ~= nil then fail("gpu.shader", "create_shader: the fragment stage did not compile:\n" .. flog) end
+  const out = Shader { dev = self, vs = vs, fs = fs, closed = false }
   self:commit(staged, "create_shader")
   committed = true
-  return Shader { dev = self, vs = vs, fs = fs, closed = false }
+  return out
 end
 
 --- Idempotent; never raises. Pipelines made from it keep working.
