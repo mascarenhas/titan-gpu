@@ -195,13 +195,16 @@ jobs:
           luarocks --tree="$TITAN_PREFIX" install titan-browser "$TITAN_ROCK_VERSION"
           luarocks --tree="$TITAN_PREFIX" install titan-cui-browser "$CUI_ROCK_VERSION"
 
-      - name: Browser provider, grants, Chromium WebGL2 conformance, and doc-check
+      - name: Browser provider, grants, Chromium WebGL2 conformance, gpu.cui multi-provider gate, and doc-check
         run: |
           make gen-check
           make browser lint-browser
           make browser-test CUI_WEBGL="$TITAN_PREFIX/lib/titan-browser/0.6/cui/cui-webgl.bindings.mjs"
+          node tests-cui/browser/run.mjs \
+            --gpu-provider "build/browser-$TITAN_BUILD_PROFILE" \
+            --cui-provider "$TITAN_PREFIX/lib/titan-browser/0.6" \
+            --cui-bindings "$TITAN_PREFIX/lib/titan-browser/0.6/cui"
           make doc-check
-
       - name: Dual-rock package smoke (native + browser)
         env:
           GPU_SMOKE_BROWSER: "1"
