@@ -143,23 +143,23 @@ done
 cui_dir="$work/consumer-cui"
 mkdir -p "$cui_dir"
 cat >"$cui_dir/main.titan" <<'TITAN'
+local io = import "titan.io"
 local cui = import "cui"
-local gpu = import "gpu"
 local gpucui = import "gpu.cui"
 local gmath = import "gpu.math"
 
-export function main()
-  const ui = cui.create()
+function main()
+  const ui = cui.Context.offscreen(320, 200)
   defer ui:close()
   const host = gpucui.attach(ui)
   defer host:close()
   const vp = host:viewport(true)
   defer vp:close()
   const m = gmath.perspective(1.0, 1.5, 0.1, 100.0)
-  if m[1] == 0.0 then error("bad perspective") end
+  if m.m0 == 0.0 then raise("bad perspective") end
   -- Offscreen Context has no GL context, so Host:device() cleanly returns nil.
-  if host:device() ~= nil then error("expected nil device on offscreen Context") end
-  print("smoke-cui: ok " .. gpu.VERSION)
+  if host:device() ~= nil then raise("expected nil device on offscreen Context") end
+  io.println("smoke-cui: ok cui=" .. cui.VERSION)
 end
 TITAN
 "$titanc" -q -o "$cui_dir/out" --tree "$cui_dir" --exe "$cui_dir/consumer-cui$exe_ext" main
