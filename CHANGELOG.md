@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-10)
 
 Initial release of `titan-gpu` and its browser companion rock `titan-gpu-browser`:
 a portable, render-pass 2D/3D GPU rendering library for Titan `>= 0.6.5, < 0.7`,
