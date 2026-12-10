@@ -7,11 +7,7 @@ local function open_device(ui: cui.Context): gpu.Device
   return gpu.open_gl(draw.gl_loader(ui), ui)
 end
 
-local function nothing()
-end
-
--- The Image's texture as an opaque Texture of `dev`, and what ends the loan besides closing it
--- (natively nothing: the texture is a GL name).
-local function lend(dev: gpu.Device, image: draw.Image): (gpu.Texture, function())
-  return gpu.borrow_texture(dev, draw.gl_texture_name(image), image.width, image.height), nothing
+-- The Image's texture as an opaque Texture of `dev`. CUI owns the underlying GL texture name.
+local function lend(dev: gpu.Device, image: draw.Image): gpu.Texture
+  return gpu.borrow_texture(dev, draw.gl_texture_name(image), image.width, image.height)
 end

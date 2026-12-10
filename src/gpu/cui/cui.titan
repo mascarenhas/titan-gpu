@@ -99,8 +99,6 @@ local record Lease
   const dev: gpu.Device
   const image: draw.Image
   const color: gpu.Texture
-  -- Ends the loan of the Image's texture handle (browser), after `color` is closed.
-  const release: function()
   const target: gpu.Target
 end
 
@@ -109,7 +107,6 @@ end
 local function end_lease(l: Lease)
   l.target:close()
   l.color:close()
-  l.release()
   l.image:close()
 end
 
@@ -137,14 +134,11 @@ local function Viewport:stage(dev: gpu.Device, width: integer, height: integer):
   const image = draw.create_target(self.host.ui, width, height)
   local ok = false
   defer if not ok then image:close() end
-  const color, release = lend(dev, image)
-  defer if not ok then
-    color:close()
-    release()
-  end
+  const color = lend(dev, image)
+  defer if not ok then color:close() end
   const target = dev:create_target(color, self.depth, true)
   ok = true
-  return Lease { dev = dev, image = image, color = color, release = release, target = target }
+  return Lease { dev = dev, image = image, color = color, target = target }
 end
 
 --- The target to draw the picture into, `width_px` x `height_px` pixels, or nil when the host

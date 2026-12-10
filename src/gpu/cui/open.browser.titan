@@ -9,14 +9,10 @@ local function open_device(ui: cui.Context): gpu.Device
   return gpu.open_webgl2(draw.gl_context(ui) as browser.BrowserHandle, ui)
 end
 
--- The Image's texture as an opaque Texture of `dev`, and what ends the loan besides closing it:
--- `draw.gl_texture` hands out a handle of its own per call, which `gpu` does not take over;
--- closing it (never the WebGLTexture, which CUI deletes) ends the loan.
-local function lend(dev: gpu.Device, image: draw.Image): (gpu.Texture, function())
-  const handle = draw.gl_texture(image) as browser.BrowserHandle
-  local ok = false
-  defer if not ok then handle:close() end
-  const tex = gpu.borrow_texture(dev, handle, image.width, image.height)
-  ok = true
-  return tex, function () handle:close() end
+-- The Image's texture as an opaque Texture of `dev`. `draw.gl_texture` returns CUI's own
+-- borrowed WebGLTexture handle, which CUI owns and closes when the Image is destroyed:
+-- never close it here (closing early breaks same-frame `show(); close()` and leaks the
+-- WebGLTexture in CUI's presenter teardown).
+local function lend(dev: gpu.Device, image: draw.Image): gpu.Texture
+  return gpu.borrow_texture(dev, draw.gl_texture(image) as browser.BrowserHandle, image.width, image.height)
 end
