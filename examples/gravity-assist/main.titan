@@ -1,0 +1,532 @@
+--- 3D Gravity Assist Simulator — portable `titan-gpu` + `titan-cui` edition.
+-- Runs from one unchanged Titan source on native X11, Wayland, macOS, Windows, and browser
+-- WebGL2, reusing `orbit.titan` and `textures.titan` verbatim from the Three.js reference.
+--
+-- CLI / browser query flags:
+--   --preset=1|2|3   select mission preset (default 1)
+--   --launch         start flying immediately (default)
+--   --plan           start paused in Plan mode (`dirty = false` skips redundant renders)
+--   --steps=N        advance N deterministic `orbit.FIXED_TICK_DT` steps
+--   --freeze         after `--steps=N`, stop simulation time and keep drawing (browser probes)
+--   --frames=N       quit cleanly after N rendered frames (native automated capture)
+--   --guide          enable the predicted ballistic guide curve
+--   --opengl         force CUI's OpenGL renderer on software OpenGL drivers (Xvfb/cage)
+--   --input-log      log interaction, camera, and telemetry changes
+-- @module main
+local cui = import "cui"
+local app = import "cui.app"
+local layout = import "cui.layout"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local io = import "io"
+local math = import "math"
+local strings = import "string"
+local orbit = import "orbit"
+local scene_mod = import "scene"
+local hud_mod = import "hud"
+
+local const VIEW_ID: string = "gravity-viewport"
+local const SPEED_MULTS: const {float} = { 1.0, 2.0, 4.0, 0.5 }
+local const SPEED_LABELS: const {string} = { "1x", "2x", "4x", "0.5x" }
+local const MAX_STEPS_PER_FRAME: integer = 16
+local const TAP_PULSE_SECS: float = 0.22
+local const CAM_HINT_SECS: float = 1.25
+
+local function has_flag(args: {string}, want: string): boolean
+  for i = 1, #args do
+    if args[i] == want then return true end
+  end
+  return false
+end
+
+local function opt_value(args: {string}, prefix: string): string?
+  for i = 1, #args do
+    const a = args[i]
+    if strings.sub(a, 1, #prefix) == prefix then return strings.sub(a, #prefix + 1) end
+  end
+  return nil
+end
+
+local function int_option(args: {string}, prefix: string, default: integer): integer
+  const s? = opt_value(args, prefix)
+  if s == nil then return default end
+  return math.tointeger(s) or default
+end
+
+local function phase_info(phase: orbit.MissionPhase, dv: float): (string, string)
+  case phase
+  when planning() then
+    return "PLAN", "Adjust sliders or press Launch | ? Help"
+  when flying(_, assisted, ring_crossed) then
+    if assisted and ring_crossed then
+      return "ASSIST+RING", strings.format("Ring dive + gravity assist (dv %+.2f)", dv)
+    elseif assisted then
+      return "ASSIST", strings.format("Titan gravity assist active (dv %+.2f)", dv)
+    elseif ring_crossed then
+      return "RING DIVE", "Crossed Saturn ring plane"
+    end
+    return "CRUISE", "Space/B burn | Shift/X retro | Arrows orbit | ? Help"
+  when intercept(gain, _, score) then
+    return "INTERCEPT", strings.format("Gate threaded! dv %+.2f | Score %d", gain, score)
+  when captured(body) then
+    return "CAPTURED", strings.format("Captured by %s | burn or adjust Speed in Plan", body)
+  when escaped(gain) then
+    return "ESCAPED", strings.format("Hyperbolic escape | dv %+.2f | press Plan", gain)
+  end
+end
+
+local record SimApp
+  const host: gcui.Host
+  const view: gcui.Viewport
+  const scene: scene_mod.Scene
+  const ctrl: orbit.Controls
+
+  preset_id: integer
+  best: integer
+  plan: orbit.MissionPlan
+  craft: orbit.Craft
+  show_guide: boolean
+  speed_idx: integer
+  sim_accum: float
+  dirty: boolean
+  help_open: boolean
+  want_focus: boolean
+
+  pulse_prograde: float
+  pulse_retro: float
+  cam_hint_timer: float
+  btn_burn_held: boolean
+  btn_retro_held: boolean
+
+  frames: integer
+  total_steps: integer
+  frozen: boolean
+  frozen_logged: boolean
+  const target_steps: integer
+  const freeze_on_steps: boolean
+  const frame_limit: integer
+  const input_log: boolean
+end
+
+local function SimApp:is_flying(): boolean
+  case self.craft.phase
+  when flying(_, _, _) then return true
+  else return false
+  end
+end
+
+local function SimApp:active_burn_mode(): integer
+  if not self:is_flying() or self.craft.fuel <= 0.0 then return 0 end
+  if self.ctrl.prograde then return 1 end
+  if self.ctrl.retrograde then return -1 end
+  if self.ctrl.normal_up then return 2 end
+  if self.ctrl.normal_down then return -2 end
+  return 0
+end
+
+local function SimApp:thruster_status(): (string, string)
+  const want = self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down
+  if self:is_flying() and want then
+    if self.craft.fuel <= 0.0 then return "empty", "FUEL EMPTY"
+    elseif self.ctrl.prograde then return "prograde", "PROGRADE +dv"
+    elseif self.ctrl.retrograde then return "retro", "RETRO BRAKE -dv"
+    elseif self.ctrl.normal_up then return "normal", "NORMAL +Y"
+    else return "normal", "NORMAL -Y" end
+  end
+  return "idle", "THRUST: IDLE"
+end
+
+local function SimApp:telemetry_strings(dragging: boolean, arrows_down: boolean): (string, string, string, string)
+  const tag, phase_note = phase_info(self.craft.phase, self.craft.dv_gain)
+  const cam_active = arrows_down or self.cam_hint_timer > 0.0 or dragging
+  const note = cam_active and "CAMERA ORBIT (Space/Shift = Burn/Retro)" or phase_note
+  const spd = self.craft.vel:length()
+  const hud_line = strings.format(
+    "%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
+    tag, spd, self.craft.dv_gain, self.craft.titan_dist, self.craft.fuel)
+  const ui_line = strings.format(
+    "%s | v %.2f | dV %+.2f | Titan %.1f | Fuel %.0f%%",
+    tag, spd, self.craft.dv_gain, self.craft.titan_dist, self.craft.fuel)
+  return tag, hud_line, ui_line, note
+end
+
+local function SimApp:log_telemetry(kind: string)
+  const tag, hud_line, _, _ = self:telemetry_strings(false, false)
+  const c = self.craft
+  const gate_d = c.pos:distance(self.plan.gate)
+  io.print(strings.format(
+    "gravity: %s preset=%d steps=%d t=%.6f phase=%s hud=\"%s\" pos=%.5f,%.5f,%.5f vel=%.5f,%.5f,%.5f saturn=%.5f titan=%.5f gate=%.5f fuel=%.2f dv=%.5f renders=%d devices=%d",
+    kind, self.preset_id, self.total_steps, c.time, tag, hud_line,
+    c.pos.x, c.pos.y, c.pos.z, c.vel.x, c.vel.y, c.vel.z,
+    c.saturn_dist, c.titan_dist, gate_d, c.fuel, c.dv_gain,
+    self.scene:renders(), self.scene:devices()))
+end
+
+local function SimApp:sync_guide()
+  if self.show_guide then
+    const bytes, count = orbit.predict_path(self.plan, 130)
+    self.scene:set_guide(bytes, count)
+  else
+    self.scene:hide_guide()
+  end
+end
+
+local function SimApp:select_preset(index: integer, start_flying: boolean)
+  self.preset_id = index
+  self.plan = orbit.make_preset(index)
+  self.craft = orbit.Craft.from_plan(self.plan, start_flying)
+  self.sim_accum = 0.0
+  self.total_steps = 0
+  self.frozen = false
+  self.frozen_logged = false
+  self.scene:configure_gate(self.plan.gate, orbit.GATE_RADIUS)
+  self.scene:reset_trail()
+  self:sync_guide()
+  self.dirty = true
+end
+
+local function SimApp:enter_plan()
+  self.craft = orbit.Craft.from_plan(self.plan, false)
+  self.sim_accum = 0.0
+  self.total_steps = 0
+  self.frozen = false
+  self.frozen_logged = false
+  self.scene:reset_trail()
+  self:sync_guide()
+  self.dirty = true
+end
+
+local function SimApp:launch()
+  self.craft = orbit.Craft.from_plan(self.plan, true)
+  self.sim_accum = 0.0
+  self.total_steps = 0
+  self.frozen = false
+  self.frozen_logged = false
+  self.scene:reset_trail()
+  self.dirty = true
+end
+
+local function SimApp:step_once(): boolean
+  const cue? = self.craft:step(orbit.FIXED_TICK_DT, self.plan, self.ctrl)
+  self.total_steps = self.total_steps + 1
+  local should_append = false
+  case self.craft.phase
+  when flying(_, _, _) then should_append = true
+  when intercept(_, _, score) then
+    should_append = true
+    if score > self.best then self.best = score end
+  else
+    self.sim_accum = 0.0
+  end
+  if should_append then self.scene:append_trail(self.craft.pos, self.craft.dv_gain) end
+  if cue == "assist" then self.scene:trigger_assist_pulse()
+  elseif cue == "intercept" then self.scene:trigger_intercept_pulse(); return false
+  elseif cue == "capture" or cue == "escape" then return false end
+  return true
+end
+
+local function SimApp:run_steps(count: integer)
+  for _ = 1, count do
+    if not self:is_flying() then break end
+    if not self:step_once() then break end
+  end
+  self.dirty = true
+end
+
+local function SimApp:frame(window: app.App, u: cui.Context)
+  self.frames = self.frames + 1
+  const raw_dt = math.min(math.max(u:delta_time(), 0.0), 0.05)
+
+  if self.pulse_prograde > 0.0 then
+    self.pulse_prograde = math.max(0.0, self.pulse_prograde - raw_dt)
+    self.dirty = true
+  end
+  if self.pulse_retro > 0.0 then
+    self.pulse_retro = math.max(0.0, self.pulse_retro - raw_dt)
+    self.dirty = true
+  end
+  if self.cam_hint_timer > 0.0 then
+    self.cam_hint_timer = math.max(0.0, self.cam_hint_timer - raw_dt)
+    if self.cam_hint_timer <= 0.0 then self.dirty = true end
+  end
+
+  local vp_it: gcui.Interaction? = nil
+  local hud_ev: hud_mod.HudEvents? = nil
+  local arrows_down = false
+  local active_now = false
+
+  layout.box { ui = u, id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
+    if self.frames == 1 or self.want_focus then
+      self.view:focus(u, VIEW_ID)
+      self.want_focus = false
+    end
+
+    const animate_spins = self:is_flying() and not self.frozen
+    const need_draw = self.dirty or animate_spins
+
+    const it = self.view:show {
+      ui = u,
+      id = VIEW_ID,
+      width = cui.FILL,
+      height = cui.FILL,
+      focusable = true,
+      dirty = need_draw,
+      render = function (target: gpu.Target)
+        const dev? = self.host:device()
+        if dev == nil then return end
+        const rebuilt = self.scene:render(dev, target, self.craft, self.plan, self:active_burn_mode(), animate_spins)
+        if rebuilt then
+          io.print(strings.format("gravity: device %d frame=%d epoch=%d desc=%s",
+            self.scene:devices(), self.frames, u:gl_epoch(), dev:describe()))
+        end
+        self.dirty = false
+      end,
+    }
+    vp_it = it
+
+    const th_state, th_text = self:thruster_status()
+    const _, _, ui_line, note = self:telemetry_strings(it.pressed, arrows_down)
+    hud_ev = hud_mod.draw(
+      u, self.plan, self.craft, self.preset_id, self.best, SPEED_LABELS[self.speed_idx],
+      self.show_guide, self.scene:is_following(), th_state, th_text, ui_line, note,
+      self.help_open, self.host:device() ~= nil
+    )
+  end }
+
+  const ev? = hud_ev
+  if ev ~= nil then
+    self.btn_burn_held = ev.burn_held
+    self.btn_retro_held = ev.retro_held
+    if ev.burn_clicked then self.pulse_prograde = TAP_PULSE_SECS; self.dirty = true end
+    if ev.retro_clicked then self.pulse_retro = TAP_PULSE_SECS; self.dirty = true end
+    if ev.preset_selected ~= 0 then
+      self:select_preset(ev.preset_selected, true)
+      if self.input_log then io.print("gravity: input preset=" .. ev.preset_selected) end
+    end
+    if ev.slider_changed then
+      self:enter_plan()
+      if self.input_log then io.print("gravity: input slider") end
+    end
+    if ev.launch_clicked then self:launch() end
+    if ev.plan_clicked then self:enter_plan() end
+    if ev.speed_clicked then
+      self.speed_idx = (self.speed_idx % #SPEED_MULTS) + 1
+      self.dirty = true
+    end
+    if ev.guide_toggled then
+      self.show_guide = not self.show_guide
+      self:sync_guide()
+      self.dirty = true
+    end
+    if ev.follow_toggled then
+      self.scene:set_follow(not self.scene:is_following())
+      self.dirty = true
+    end
+    if ev.help_closed then
+      self.want_focus = true
+      if self.input_log then io.print("gravity: input help=closed") end
+    elseif not self.help_open and ev.help_open_next then
+      if self.input_log then io.print("gravity: input help=opened") end
+    end
+    self.help_open = ev.help_open_next
+  end
+
+  -- Keyboard & viewport interaction
+  const question = u:key_pressed(cui.KEY_SLASH) and (u:key_mods() & cui.MOD_SHIFT) ~= 0
+  if self.help_open then
+    if question then
+      self.help_open = false
+      self.want_focus = true
+      if self.input_log then io.print("gravity: input help=closed-key") end
+    end
+    self.ctrl.prograde = false
+    self.ctrl.retrograde = false
+    self.ctrl.normal_up = false
+    self.ctrl.normal_down = false
+  else
+    const it? = vp_it
+    if it ~= nil then
+      if it.pressed and (it.drag_dx ~= 0.0 or it.drag_dy ~= 0.0) then
+        self.scene:orbit_by(-it.drag_dx * 0.008, it.drag_dy * 0.008)
+        self.cam_hint_timer = CAM_HINT_SECS
+        self.dirty = true
+        if self.input_log then
+          const y, p, d = self.scene:camera_state()
+          io.print(strings.format("gravity: input drag dx=%.1f dy=%.1f cam=%.3f,%.3f,%.2f",
+            it.drag_dx, it.drag_dy, y, p, d))
+        end
+      end
+      if it.wheel_y ~= 0.0 then
+        self.scene:zoom_by(-it.wheel_y * 40.0)
+        self.dirty = true
+        if self.input_log then
+          const y, p, d = self.scene:camera_state()
+          io.print(strings.format("gravity: input wheel wy=%.2f cam=%.3f,%.3f,%.2f", it.wheel_y, y, p, d))
+        end
+      end
+      const focused = it.focused
+      const mods = u:key_mods()
+      const k_pro = focused and (u:key_down(cui.KEY_SPACE) or u:key_down(cui.KEY_B))
+      const k_ret = focused and (((mods & cui.MOD_SHIFT) ~= 0) or u:key_down(cui.KEY_X))
+      const k_up = focused and u:key_down(cui.KEY_Q)
+      const k_dn = focused and u:key_down(cui.KEY_E)
+      self.ctrl.prograde = k_pro or self.btn_burn_held or self.pulse_prograde > 0.0
+      self.ctrl.retrograde = k_ret or self.btn_retro_held or self.pulse_retro > 0.0
+      self.ctrl.normal_up = k_up
+      self.ctrl.normal_down = k_dn
+      if self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down then
+        self.dirty = true
+        if self.input_log and self.frames % 10 == 0 then
+          io.print(strings.format("gravity: input burn mode=%d fuel=%.1f", self:active_burn_mode(), self.craft.fuel))
+        end
+      end
+      if focused then
+        local dyaw, dpitch = 0.0, 0.0
+        const cam_dt = raw_dt > 0.0 and raw_dt or (1.0 / 60.0)
+        if u:key_down(cui.KEY_LEFT) then dyaw = dyaw - 1.5 * cam_dt; arrows_down = true end
+        if u:key_down(cui.KEY_RIGHT) then dyaw = dyaw + 1.5 * cam_dt; arrows_down = true end
+        if u:key_down(cui.KEY_UP) then dpitch = dpitch + 1.1 * cam_dt; arrows_down = true end
+        if u:key_down(cui.KEY_DOWN) then dpitch = dpitch - 1.1 * cam_dt; arrows_down = true end
+        if dyaw ~= 0.0 or dpitch ~= 0.0 then
+          self.scene:orbit_by(dyaw, dpitch)
+          self.cam_hint_timer = CAM_HINT_SECS
+          self.dirty = true
+          if self.input_log then
+            const y, p, d = self.scene:camera_state()
+            io.print(strings.format("gravity: input arrow cam=%.3f,%.3f,%.2f", y, p, d))
+          end
+        end
+      end
+    end
+
+    if not u:wants_keyboard() then
+      if question then
+        self.help_open = true
+        self.dirty = true
+        if self.input_log then io.print("gravity: input help=opened-key") end
+      elseif u:key_pressed(cui.KEY_ENTER) then
+        self:launch()
+        if self.input_log then io.print("gravity: input key=enter") end
+      elseif u:key_pressed(cui.KEY_R) then
+        self:enter_plan()
+        if self.input_log then io.print("gravity: input key=r") end
+      elseif u:key_pressed(cui.KEY_1) then
+        self:select_preset(1, true)
+        if self.input_log then io.print("gravity: input key=1") end
+      elseif u:key_pressed(cui.KEY_2) then
+        self:select_preset(2, true)
+        if self.input_log then io.print("gravity: input key=2") end
+      elseif u:key_pressed(cui.KEY_3) then
+        self:select_preset(3, true)
+        if self.input_log then io.print("gravity: input key=3") end
+      end
+    end
+  end
+
+  -- Deterministic step mode vs real-time fixed-step accumulator
+  if self.target_steps > 0 and self.total_steps < self.target_steps and self:is_flying() then
+    self:run_steps(self.target_steps - self.total_steps)
+    if self.freeze_on_steps then self.frozen = true end
+    self.dirty = true
+  elseif not self.frozen and self:is_flying() and raw_dt > 0.0 then
+    self.sim_accum = self.sim_accum + raw_dt * orbit.BASE_TIME_SCALE * SPEED_MULTS[self.speed_idx]
+    local steps = 0
+    while self.sim_accum >= orbit.FIXED_TICK_DT and steps < MAX_STEPS_PER_FRAME do
+      self.sim_accum = self.sim_accum - orbit.FIXED_TICK_DT
+      steps = steps + 1
+      if not self:step_once() then break end
+    end
+    if steps > 0 then self.dirty = true end
+  end
+
+  if self.frozen and not self.frozen_logged and self.scene:renders() >= 1 then
+    self.frozen_logged = true
+    self:log_telemetry("frozen")
+  end
+
+  active_now = (self:is_flying() and not self.frozen)
+    or self.dirty
+    or self.pulse_prograde > 0.0
+    or self.pulse_retro > 0.0
+    or self.cam_hint_timer > 0.0
+    or self.frames <= 3
+  if active_now then u:request_redraw() end
+
+  if self.frame_limit > 0 and self.frames >= self.frame_limit then
+    self:log_telemetry("done")
+    window:quit()
+  end
+end
+
+function main(args: {string}): integer
+  const preset = int_option(args, "--preset=", 1)
+  const start_plan = has_flag(args, "--plan")
+  const target_steps = int_option(args, "--steps=", 0)
+  const freeze = has_flag(args, "--freeze")
+  const frame_limit = int_option(args, "--frames=", 0)
+  const show_guide = has_flag(args, "--guide")
+  const input_log = has_flag(args, "--input-log")
+  const renderer = has_flag(args, "--opengl") and app.RENDERER_OPENGL or app.RENDERER_AUTO
+
+  const window = app.create {
+    title = "3D Gravity Assist — titan-gpu + titan-cui",
+    width = 1280,
+    height = 800,
+    renderer = renderer,
+    theme = cui.THEME_DARK,
+    accent = cui.ACCENT_AMBER,
+  }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+  const scene = scene_mod.Scene()
+  defer scene:close()
+
+  const plan = orbit.make_preset(preset)
+  const start_flying = not start_plan or has_flag(args, "--launch")
+  const craft = orbit.Craft.from_plan(plan, start_flying)
+  const sim = SimApp {
+    host = host,
+    view = view,
+    scene = scene,
+    ctrl = orbit.Controls(false, false, false, false),
+    preset_id = preset,
+    best = 0,
+    plan = plan,
+    craft = craft,
+    show_guide = show_guide,
+    speed_idx = 1,
+    sim_accum = 0.0,
+    dirty = true,
+    help_open = false,
+    want_focus = true,
+    pulse_prograde = 0.0,
+    pulse_retro = 0.0,
+    cam_hint_timer = 0.0,
+    btn_burn_held = false,
+    btn_retro_held = false,
+    frames = 0,
+    total_steps = 0,
+    frozen = false,
+    frozen_logged = false,
+    target_steps = target_steps,
+    freeze_on_steps = freeze,
+    frame_limit = frame_limit,
+    input_log = input_log,
+  }
+  sim.scene:configure_gate(plan.gate, orbit.GATE_RADIUS)
+  sim.scene:reset_trail()
+  sim:sync_guide()
+  if target_steps > 0 then
+    sim:run_steps(target_steps)
+    if freeze then sim.frozen = true end
+  end
+
+  window:run(function (u: cui.Context)
+    sim:frame(window, u)
+  end)
+  return 0
+end

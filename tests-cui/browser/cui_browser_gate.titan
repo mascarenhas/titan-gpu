@@ -1,0 +1,460 @@
+--- Browser integration and multi-provider gate for `gpu.cui` and the titan-cui issue #1 scene.
+-- Linked in both archive orders (`cui.a` before `gpu.a`, and `gpu.a` before `cui.a`) and driven
+-- by `tests-cui/browser/run.mjs` in headless Chromium (WebGL2):
+--   --mode=composite   2-half V-flip composite, Interaction (scale, drag, release, wheel, focus,
+--                      keys), resize, WEBGL_lose_context -> device 2 recovery, clean teardown
+--   --mode=iso-behind  issue #1 room (`iso_room`) with player behind the front wall (2.9, 3.3)
+--   --mode=iso-front   issue #1 room (`iso_room`) with player in front of the wall (2.6, 5.0)
+--   --mode=show-close  20 resize re-leases plus `show(); close()` in one frame
+--   --readback         also check target `dev:read_pixels` against the 6 issue #1 probes
+-- @module cui_browser_gate
+local cui = import "cui"
+local app = import "cui.app"
+local controls = import "cui.controls"
+local layout = import "cui.layout"
+local gpu = import "gpu"
+local gcui = import "gpu.cui"
+local iso = import "iso_room"
+local io = import "io"
+local math = import "math"
+local strings = import "string"
+
+local const HALVES_VS: string = [[
+in vec2 a_pos;
+in vec3 a_col;
+out vec3 v_col;
+void main() {
+  v_col = a_col;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+]]
+
+local const HALVES_FS: string = [[
+in vec3 v_col;
+out vec4 frag_color;
+void main() {
+  frag_color = vec4(v_col, 1.0);
+}
+]]
+
+local const HALVES_LAYOUT: gpu.VertexLayout = gpu.vertex_layout({
+  gpu.attr("a_pos", gpu.ATTR_FLOAT2),
+  gpu.attr("a_col", gpu.ATTR_FLOAT3),
+})
+
+local record HalvesRenderer
+  const dev: gpu.Device
+  const pipe: gpu.Pipeline
+  const vb: gpu.Buffer
+  closed: boolean
+end
+
+local function HalvesRenderer.open(dev: gpu.Device): HalvesRenderer
+  const sh = dev:create_shader(HALVES_VS, HALVES_FS)
+  defer sh:close()
+  const pipe = dev:create_pipeline { shader = sh, vertices = HALVES_LAYOUT, blend = gpu.BLEND_OPAQUE }
+  local ok = false
+  defer if not ok then pipe:close() end
+  -- Two quads in OpenGL clip space (y up): top half [0, 1] red, bottom half [-1, 0] blue.
+  const f = gpu.floats(12 * 5)
+  const put = function (idx: integer, x: float, y: float, r: float, g: float, b: float)
+    const at = idx * 5
+    f:set4(at, x, y, r, g)
+    f:set(at + 4, b)
+  end
+  -- Top half (y in [0, 1]) -> red
+  put(0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  put(1,  1.0, 0.0, 1.0, 0.0, 0.0)
+  put(2,  1.0, 1.0, 1.0, 0.0, 0.0)
+  put(3, -1.0, 0.0, 1.0, 0.0, 0.0)
+  put(4,  1.0, 1.0, 1.0, 0.0, 0.0)
+  put(5, -1.0, 1.0, 1.0, 0.0, 0.0)
+  -- Bottom half (y in [-1, 0]) -> blue
+  put(6,  -1.0, -1.0, 0.0, 0.0, 1.0)
+  put(7,   1.0, -1.0, 0.0, 0.0, 1.0)
+  put(8,   1.0,  0.0, 0.0, 0.0, 1.0)
+  put(9,  -1.0, -1.0, 0.0, 0.0, 1.0)
+  put(10,  1.0,  0.0, 0.0, 0.0, 1.0)
+  put(11, -1.0,  0.0, 0.0, 0.0, 1.0)
+  const vb = dev:create_buffer(gpu.BUFFER_VERTEX, 12 * 5 * 4)
+  defer if not ok then vb:close() end
+  vb:write_floats(0, f)
+  ok = true
+  return HalvesRenderer { dev = dev, pipe = pipe, vb = vb, closed = false }
+end
+
+local function HalvesRenderer:render(target: gpu.Target)
+  self.dev:pass(target, function (p: gpu.Pass)
+    p:set_pipeline(self.pipe)
+    p:set_vertices(self.vb)
+    p:draw(0, 12)
+  end, gpu.rgba(0.0, 0.0, 0.0, 1.0), true)
+end
+
+local function HalvesRenderer:close()
+  if self.closed then return end
+  self.closed = true
+  self.pipe:close()
+  self.vb:close()
+end
+
+local function has_arg(args: {string}, want: string): boolean
+  for i = 1, #args do
+    if args[i] == want then return true end
+  end
+  return false
+end
+
+local function opt_arg(args: {string}, prefix: string): string?
+  for i = 1, #args do
+    const a = args[i]
+    if strings.sub(a, 1, #prefix) == prefix then return strings.sub(a, #prefix + 1) end
+  end
+  return nil
+end
+
+local function round_int(v: float): integer
+  return math.tointeger(math.floor(v + 0.5)) or 0
+end
+
+local function floor_int(v: float): integer
+  return math.tointeger(math.floor(v)) or 0
+end
+
+local function q(v: float): integer
+  return round_int(v * 255.0)
+end
+
+local function clamp255(v: float): integer
+  if v < 0.0 then return 0 end
+  if v > 255.0 then return 255 end
+  return round_int(v)
+end
+
+local function lit_color(rgb: const? {integer}, lr: float, lg: float, lb: float): (integer, integer, integer)
+  return clamp255(rgb[1] * q(lr) / 255.0), clamp255(rgb[2] * q(lg) / 255.0), clamp255(rgb[3] * q(lb) / 255.0)
+end
+
+local function pack_rgba(r: integer, g: integer, b: integer): integer
+  return (r << 24) | (g << 16) | (b << 8) | 0xff
+end
+
+local function hex_rgba(c: integer): string
+  return strings.format("#%02x%02x%02x%02x", (c >> 24) & 0xff, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff)
+end
+
+local function near_rgba(a: integer, b: integer, tol: integer): boolean
+  for shift = 0, 24, 8 do
+    if math.abs(((a >> shift) & 0xff) - ((b >> shift) & 0xff)) > tol then return false end
+  end
+  return true
+end
+
+local function rows_pixel(rgba: string, width: integer, x: integer, y: integer): integer
+  const i = (y * width + x) * 4 + 1
+  const r, g, b, a = strings.byte(rgba, i, i + 3)
+  return (r << 24) | (g << 16) | (b << 8) | a
+end
+
+local record Probe
+  const name: string
+  const x: integer
+  const y: integer
+  const want: integer
+end
+
+local function iso_probes(w: integer, h: integer, behind: boolean): {Probe}
+  const f = iso.fit(w, h)
+  const out: {Probe} = {}
+  const add = function (name: string, x: float, y: float, want: integer)
+    out[#out + 1] = Probe { name = name, x = floor_int(x), y = floor_int(y), want = want }
+  end
+  local r, g, b = lit_color(iso.FLOOR_A, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  local x, y = f:pixel(4.5, 2.5)
+  add("lit-floor", x, y, pack_rgba(r, g, b))
+  r, g, b = lit_color(iso.FLOOR_B, iso.AMBIENT, iso.AMBIENT, iso.AMBIENT)
+  x, y = f:pixel(2.5, 5.5)
+  add("shadowed-floor", x, y, pack_rgba(r, g, b))
+  r, g, b = lit_color(iso.FLOOR_A, iso.AMBIENT, iso.AMBIENT, iso.AMBIENT)
+  x, y = f:pixel(3.55, 5.5)
+  add("shadow-edge-dark", x, y, pack_rgba(r, g, b))
+  r, g, b = lit_color(iso.FLOOR_A, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  x, y = f:pixel(3.85, 5.5)
+  add("shadow-edge-lit", x, y, pack_rgba(r, g, b))
+  const wr, wg, wb = iso.WALL[1] * iso.SHADE_X, iso.WALL[2] * iso.SHADE_X, iso.WALL[3] * iso.SHADE_X
+  const fr, fg, fb = lit_color(iso.FLOOR_B, iso.LIGHT_R, iso.LIGHT_G, iso.LIGHT_B)
+  x, y = f:scene_pixel(-27.0, 104.0)
+  if behind then
+    const a = iso.FADE_ALPHA
+    add("front-wall-faded", x, y,
+        pack_rgba(clamp255(wr * a + fr * (1.0 - a)), clamp255(wg * a + fg * (1.0 - a)), clamp255(wb * a + fb * (1.0 - a))))
+  else
+    add("front-wall-unfaded", x, y, pack_rgba(clamp255(wr), clamp255(wg), clamp255(wb)))
+  end
+  x, y = f:scene_pixel(-40.0, 100.0)
+  add("neighbor-unfaded", x, y, pack_rgba(clamp255(wr), clamp255(wg), clamp255(wb)))
+  return out
+end
+
+local function run_composite(): integer
+  const window = app.create { title = "gpu.cui browser composite", width = 640, height = 440, renderer = app.RENDERER_OPENGL }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+
+  local renderer: HalvesRenderer? = nil
+  defer do
+    const r? = renderer
+    if r ~= nil then r:close() end
+  end
+
+  local devices = 0
+  local frames = 0
+  local renders = 0
+  local vp_w = 320.0
+  local vp_h = 200.0
+  local resize_step = 0
+  local ready_logged = false
+  local restored_logged = false
+  local last_dev: gpu.Device? = nil
+  local want_focus = false
+
+  window:run(function (u: cui.Context)
+    frames = frames + 1
+    layout.column { ui = u, id = "root", pad = 12.0, gap = 8.0, width = cui.FILL, height = cui.FILL, body = function ()
+      layout.row { ui = u, id = "bar", gap = 8.0, height = cui.FIT, body = function ()
+        if controls.button { ui = u, label = "Resize" } then
+          resize_step = resize_step + 1
+          if resize_step % 2 == 1 then vp_w = 240.0; vp_h = 160.0 else vp_w = 320.0; vp_h = 200.0 end
+          want_focus = true
+          io.print(strings.format("gate: resized %dx%d step=%d", round_int(vp_w), round_int(vp_h), resize_step))
+          u:request_redraw()
+        end
+        if controls.button { ui = u, label = "Quit" } then
+          io.print("gate: quit-clicked")
+          window:quit()
+        end
+      end }
+
+      if frames == 1 or want_focus then view:focus(u, "vp"); want_focus = false end
+      const it = view:show { ui = u, id = "vp", width = cui.px(vp_w), height = cui.px(vp_h), focusable = true,
+                             dirty = true, render = function (target: gpu.Target)
+        const dev? = host:device()
+        if dev == nil then return end
+        local r? = renderer
+        if r == nil or r.dev ~= dev then
+          if r ~= nil then r:close() end
+          r = HalvesRenderer.open(dev)
+          renderer = r
+          last_dev = dev
+          devices = devices + 1
+          io.print(strings.format("gate: device %d epoch=%d desc=%s", devices, u:gl_epoch(), dev:describe()))
+        end
+        r:render(target)
+        renders = renders + 1
+      end }
+
+      if not ready_logged and devices >= 1 and it.w > 0.0 and frames >= 2 then
+        ready_logged = true
+        io.print(strings.format("gate: ready rect=%d,%d,%d,%d scale=%.2f focused=%s renders=%d",
+          round_int(it.x), round_int(it.y), round_int(it.w), round_int(it.h), it.scale,
+          it.focused and "true" or "false", renders))
+      end
+      if not restored_logged and devices >= 2 and renders > 0 then
+        restored_logged = true
+        io.print(strings.format("gate: restored device=%d rect=%d,%d,%d,%d renders=%d",
+          devices, round_int(it.x), round_int(it.y), round_int(it.w), round_int(it.h), renders))
+      end
+
+      const arrow = it.focused and u:key_pressed(cui.KEY_RIGHT)
+      if it.drag_dx ~= 0.0 or it.drag_dy ~= 0.0 or it.released or it.wheel_y ~= 0.0 or arrow then
+        io.print(strings.format("gate: input press=%s click=%s rel=%s drag=%.1f,%.1f wheel=%.2f,%.2f key=%s focus=%s scale=%.2f",
+          it.pressed and "true" or "false", it.clicked and "true" or "false", it.released and "true" or "false",
+          it.drag_dx, it.drag_dy, it.wheel_x, it.wheel_y, arrow and "right" or "none",
+          it.focused and "true" or "false", it.scale))
+      end
+
+      if frames <= 3 then u:request_redraw() end
+    end }
+  end)
+
+  const r? = renderer
+  if r ~= nil then r:close(); renderer = nil end
+  view:close()
+  const dev_before? = last_dev
+  const live_before = dev_before ~= nil and dev_before:live_objects() or -1
+  host:close()
+  const live_after = dev_before ~= nil and dev_before:live_objects() or -1
+  window:close()
+  io.print(strings.format("gate: teardown devices=%d renders=%d live_before=%d live_after=%d",
+    devices, renders, live_before, live_after))
+  if devices < 1 or live_after ~= 0 then return 1 end
+  return 0
+end
+
+local function run_iso(behind: boolean, check_readback: boolean): integer
+  const label = behind and "behind" or "in-front"
+  const px, py = behind and 2.9 or 2.6, behind and 3.3 or 5.0
+  const window = app.create { title = "gpu.cui issue #1 " .. label, width = 640, height = 440, renderer = app.RENDERER_OPENGL }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(false)
+  defer view:close()
+
+  local scene: iso.Scene? = nil
+  defer do
+    const sc? = scene
+    if sc ~= nil then sc:close() end
+  end
+  local frames = 0
+  local reported = false
+  local readback_ok = not check_readback
+  local readback_done = false
+  local target_w, target_h = 0, 0
+
+  window:run(function (u: cui.Context)
+    frames = frames + 1
+    layout.column { ui = u, id = "iso-root", pad = 0.0, gap = 0.0, width = cui.FILL, height = cui.FILL, body = function ()
+      const it = view:show { ui = u, id = "room", width = cui.px(600.0), height = cui.px(400.0), dirty = true,
+                             render = function (target: gpu.Target)
+        const dev? = host:device()
+        if dev == nil then return end
+        local sc? = scene
+        if sc == nil or sc:device() ~= dev then
+          if sc ~= nil then sc:close() end
+          sc = iso.open(dev)
+          scene = sc
+          io.print("gate: device 1 desc=" .. dev:describe())
+        end
+        sc:render(target, px, py)
+        target_w, target_h = target.width, target.height
+        if not readback_done and frames >= 3 then
+          readback_done = true
+          if check_readback then
+            const list = iso_probes(target.width, target.height, behind)
+            const rgba = dev:read_pixels(target)
+            local all_ok = #rgba == target.width * target.height * 4
+            for i = 1, #list do
+              const p = list[i]
+              const got = rows_pixel(rgba, target.width, p.x, p.y)
+              const ok = near_rgba(got, p.want, 4)
+              io.print(strings.format("gate: target-probe %s (%d,%d) got=%s want=%s ok=%s",
+                p.name, p.x, p.y, hex_rgba(got), hex_rgba(p.want), ok and "true" or "false"))
+              if not ok then all_ok = false end
+            end
+            readback_ok = all_ok
+          end
+        end
+      end }
+      if readback_done and not reported and target_w > 0 and it.w > 0.0 then
+        reported = true
+        const list = iso_probes(target_w, target_h, behind)
+        const scale = u:dpi_scale()
+        const ox = round_int(it.x * scale)
+        const oy = round_int(it.y * scale)
+        io.print(strings.format("gate: iso-ready mode=%s rect=%d,%d,%d,%d target=%dx%d scale=%.2f readback_ok=%s",
+          label, ox, oy, round_int(it.w * scale), round_int(it.h * scale), target_w, target_h, scale,
+          readback_ok and "true" or "false"))
+        for i = 1, #list do
+          const p = list[i]
+          io.print(strings.format("gate: screen-probe %s %d %d %s",
+            p.name, ox + p.x, oy + p.y, hex_rgba(p.want)))
+        end
+      end
+      if u:key_pressed(cui.KEY_Q) then window:quit() end
+      if frames <= 4 then u:request_redraw() end
+    end }
+  end)
+
+  const sc? = scene
+  if sc ~= nil then sc:close(); scene = nil end
+  view:close()
+  host:close()
+  window:close()
+  io.print("gate: iso-done readback_ok=" .. (readback_ok and "true" or "false"))
+  if not reported or not readback_ok then return 1 end
+  return 0
+end
+
+local function run_show_close(): integer
+  const window = app.create { title = "gpu.cui show-close", width = 480, height = 320, renderer = app.RENDERER_OPENGL }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  const view = host:viewport(true)
+  defer view:close()
+
+  local renderer: HalvesRenderer? = nil
+  defer do
+    const r? = renderer
+    if r ~= nil then r:close() end
+  end
+
+  local frames = 0
+  local cycles = 0
+  local last_dev: gpu.Device? = nil
+  local closed_same_frame = false
+
+  window:run(function (u: cui.Context)
+    frames = frames + 1
+    if frames <= 22 then
+      const w = (frames % 2 == 0) and 200.0 or 160.0
+      const h = (frames % 2 == 0) and 120.0 or 100.0
+      view:show { ui = u, id = "cycle", width = cui.px(w), height = cui.px(h), dirty = true,
+                  render = function (target: gpu.Target)
+        const dev? = host:device()
+        if dev == nil then return end
+        local r? = renderer
+        if r == nil or r.dev ~= dev then
+          if r ~= nil then r:close() end
+          r = HalvesRenderer.open(dev)
+          renderer = r
+          last_dev = dev
+        end
+        r:render(target)
+        cycles = cycles + 1
+      end }
+      u:request_redraw()
+    elseif not closed_same_frame then
+      -- Exercise `show(); close()` in one frame (the frame still paints shown.image!).
+      view:show { ui = u, id = "cycle", width = cui.px(180.0), height = cui.px(110.0), dirty = true,
+                  render = function (target: gpu.Target)
+        const r? = renderer
+        if r ~= nil then r:render(target) end
+      end }
+      view:close()
+      closed_same_frame = true
+      u:request_redraw()
+    else
+      window:quit()
+    end
+  end)
+
+  const r? = renderer
+  if r ~= nil then r:close(); renderer = nil end
+  const dev? = last_dev
+  host:close()
+  const live_after = dev ~= nil and dev:live_objects() or -1
+  window:close()
+  io.print(strings.format("gate: show-close-ok cycles=%d live_after=%d", cycles, live_after))
+  if cycles < 15 or live_after ~= 0 then return 1 end
+  return 0
+end
+
+function main(args: {string}): integer
+  const mode = opt_arg(args, "--mode=") or "composite"
+  if mode == "composite" then return run_composite()
+  elseif mode == "iso-behind" then return run_iso(true, has_arg(args, "--readback"))
+  elseif mode == "iso-front" then return run_iso(false, has_arg(args, "--readback"))
+  elseif mode == "show-close" then return run_show_close()
+  else
+    io.print("unknown mode: " .. mode)
+    return 2
+  end
+end
