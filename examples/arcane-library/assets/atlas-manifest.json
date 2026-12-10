@@ -1,0 +1,1495 @@
+{
+ "width": 1024,
+ "height": 872,
+ "scale": 0.5,
+ "pivot": [
+  128,
+  428
+ ],
+ "feet_y": 452,
+ "index_sha256": "923019d3ba2de3bd2f5818d1128aad539fd1d726da4e274b78450f1ac4647644",
+ "deflate_bytes": 263864,
+ "base64_chars": 351820,
+ "sprites": [
+  {
+   "name": "stoneTile_N",
+   "x": 400,
+   "y": 264,
+   "w": 128,
+   "h": 74,
+   "ox": -64,
+   "oy": -32,
+   "source": "kenney_isometricDungeon/Isometric/stoneTile_N.png"
+  },
+  {
+   "name": "stone_N",
+   "x": 536,
+   "y": 264,
+   "w": 128,
+   "h": 74,
+   "ox": -64,
+   "oy": -32,
+   "source": "kenney_isometricDungeon/Isometric/stone_N.png"
+  },
+  {
+   "name": "stoneInset_N",
+   "x": 672,
+   "y": 264,
+   "w": 128,
+   "h": 74,
+   "ox": -64,
+   "oy": -32,
+   "source": "kenney_isometricDungeon/Isometric/stoneInset_N.png"
+  },
+  {
+   "name": "stoneWall_E",
+   "x": 280,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWall_E.png"
+  },
+  {
+   "name": "stoneWall_S",
+   "x": 376,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWall_S.png"
+  },
+  {
+   "name": "stoneWall_N",
+   "x": 472,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -77,
+   "source": "kenney_isometricDungeon/Isometric/stoneWall_N.png"
+  },
+  {
+   "name": "stoneWall_W",
+   "x": 568,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -77,
+   "source": "kenney_isometricDungeon/Isometric/stoneWall_W.png"
+  },
+  {
+   "name": "stoneUneven_N",
+   "x": 264,
+   "y": 264,
+   "w": 128,
+   "h": 76,
+   "ox": -64,
+   "oy": -34,
+   "source": "kenney_isometricDungeon/Isometric/stoneUneven_N.png"
+  },
+  {
+   "name": "stoneMissingTiles_N",
+   "x": 808,
+   "y": 264,
+   "w": 128,
+   "h": 74,
+   "ox": -64,
+   "oy": -32,
+   "source": "kenney_isometricDungeon/Isometric/stoneMissingTiles_N.png"
+  },
+  {
+   "name": "dirtTiles_N",
+   "x": 640,
+   "y": 368,
+   "w": 128,
+   "h": 70,
+   "ox": -64,
+   "oy": -28,
+   "source": "kenney_isometricDungeon/Isometric/dirtTiles_N.png"
+  },
+  {
+   "name": "stoneWallAged_E",
+   "x": 664,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallAged_E.png"
+  },
+  {
+   "name": "stoneWallAged_S",
+   "x": 760,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallAged_S.png"
+  },
+  {
+   "name": "stoneWallAged_N",
+   "x": 856,
+   "y": 8,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -77,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallAged_N.png"
+  },
+  {
+   "name": "stoneWallAged_W",
+   "x": 8,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -77,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallAged_W.png"
+  },
+  {
+   "name": "stone_E",
+   "x": 8,
+   "y": 368,
+   "w": 128,
+   "h": 74,
+   "ox": -64,
+   "oy": -32,
+   "source": "kenney_isometricDungeon/Isometric/stone_E.png"
+  },
+  {
+   "name": "stoneUneven_E",
+   "x": 280,
+   "y": 368,
+   "w": 128,
+   "h": 73,
+   "ox": -64,
+   "oy": -31,
+   "source": "kenney_isometricDungeon/Isometric/stoneUneven_E.png"
+  },
+  {
+   "name": "wallBooks_E",
+   "x": 104,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -101,
+   "source": "kenney_isometricLibrary/Isometric/wallBooks_E.png"
+  },
+  {
+   "name": "wallBooks_S",
+   "x": 200,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -101,
+   "source": "kenney_isometricLibrary/Isometric/wallBooks_S.png"
+  },
+  {
+   "name": "planks_E",
+   "x": 392,
+   "y": 456,
+   "w": 128,
+   "h": 67,
+   "ox": -64,
+   "oy": -26,
+   "source": "kenney_isometricDungeon/Isometric/planks_E.png"
+  },
+  {
+   "name": "planksBroken_N",
+   "x": 528,
+   "y": 456,
+   "w": 128,
+   "h": 67,
+   "ox": -64,
+   "oy": -26,
+   "source": "kenney_isometricDungeon/Isometric/planksBroken_N.png"
+  },
+  {
+   "name": "dirt_N",
+   "x": 776,
+   "y": 368,
+   "w": 128,
+   "h": 70,
+   "ox": -64,
+   "oy": -28,
+   "source": "kenney_isometricDungeon/Isometric/dirt_N.png"
+  },
+  {
+   "name": "stoneWallArchway_S",
+   "x": 296,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallArchway_S.png"
+  },
+  {
+   "name": "wallDoorway_E",
+   "x": 392,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -101,
+   "source": "kenney_isometricLibrary/Isometric/wallDoorway_E.png"
+  },
+  {
+   "name": "stoneWallGateOpen_S",
+   "x": 488,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -17,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallGateOpen_S.png"
+  },
+  {
+   "name": "stoneWallArchway_E",
+   "x": 584,
+   "y": 136,
+   "w": 81,
+   "h": 119,
+   "ox": -64,
+   "oy": -101,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallArchway_E.png"
+  },
+  {
+   "name": "stoneColumnWood_N",
+   "x": 104,
+   "y": 264,
+   "w": 32,
+   "h": 94,
+   "ox": -16,
+   "oy": -76,
+   "source": "kenney_isometricDungeon/Isometric/stoneColumnWood_N.png"
+  },
+  {
+   "name": "bookStand_N",
+   "x": 296,
+   "y": 816,
+   "w": 34,
+   "h": 39,
+   "ox": -23,
+   "oy": -25,
+   "source": "kenney_isometricLibrary/Isometric/bookStand_N.png"
+  },
+  {
+   "name": "chestClosed_S",
+   "x": 344,
+   "y": 816,
+   "w": 41,
+   "h": 35,
+   "ox": -24,
+   "oy": -16,
+   "source": "kenney_isometricDungeon/Isometric/chestClosed_S.png"
+  },
+  {
+   "name": "candleStandDouble_N",
+   "x": 320,
+   "y": 752,
+   "w": 36,
+   "h": 51,
+   "ox": -26,
+   "oy": -39,
+   "source": "kenney_isometricLibrary/Isometric/candleStandDouble_N.png"
+  },
+  {
+   "name": "stoneColumn_N",
+   "x": 144,
+   "y": 264,
+   "w": 32,
+   "h": 94,
+   "ox": -16,
+   "oy": -76,
+   "source": "kenney_isometricDungeon/Isometric/stoneColumn_N.png"
+  },
+  {
+   "name": "tableRoundChairs_N",
+   "x": 512,
+   "y": 688,
+   "w": 63,
+   "h": 53,
+   "ox": -37,
+   "oy": -31,
+   "source": "kenney_isometricDungeon/Isometric/tableRoundChairs_N.png"
+  },
+  {
+   "name": "barrel_N",
+   "x": 56,
+   "y": 816,
+   "w": 41,
+   "h": 42,
+   "ox": -25,
+   "oy": -25,
+   "source": "kenney_isometricDungeon/Isometric/barrel_N.png"
+  },
+  {
+   "name": "woodenCrates_N",
+   "x": 152,
+   "y": 752,
+   "w": 46,
+   "h": 51,
+   "ox": -27,
+   "oy": -27,
+   "source": "kenney_isometricDungeon/Isometric/woodenCrates_N.png"
+  },
+  {
+   "name": "candleStand_N",
+   "x": 368,
+   "y": 752,
+   "w": 27,
+   "h": 51,
+   "ox": -22,
+   "oy": -39,
+   "source": "kenney_isometricLibrary/Isometric/candleStand_N.png"
+  },
+  {
+   "name": "bookcaseWideBooks_S",
+   "x": 680,
+   "y": 136,
+   "w": 112,
+   "h": 112,
+   "ox": -64,
+   "oy": -83,
+   "source": "kenney_isometricLibrary/Isometric/bookcaseWideBooks_S.png"
+  },
+  {
+   "name": "bookcaseBooksLadder_S",
+   "x": 800,
+   "y": 136,
+   "w": 85,
+   "h": 98,
+   "ox": -51,
+   "oy": -76,
+   "source": "kenney_isometricLibrary/Isometric/bookcaseBooksLadder_S.png"
+  },
+  {
+   "name": "bookcaseBooks_S",
+   "x": 896,
+   "y": 136,
+   "w": 85,
+   "h": 98,
+   "ox": -51,
+   "oy": -76,
+   "source": "kenney_isometricLibrary/Isometric/bookcaseBooks_S.png"
+  },
+  {
+   "name": "floorCarpetEnd_E",
+   "x": 536,
+   "y": 816,
+   "w": 65,
+   "h": 33,
+   "ox": -49,
+   "oy": 1,
+   "source": "kenney_isometricLibrary/Isometric/floorCarpetEnd_E.png"
+  },
+  {
+   "name": "floorCarpet_E",
+   "x": 448,
+   "y": 752,
+   "w": 98,
+   "h": 50,
+   "ox": -49,
+   "oy": -16,
+   "source": "kenney_isometricLibrary/Isometric/floorCarpet_E.png"
+  },
+  {
+   "name": "floorCarpetEnd_W",
+   "x": 456,
+   "y": 816,
+   "w": 65,
+   "h": 34,
+   "ox": -16,
+   "oy": -16,
+   "source": "kenney_isometricLibrary/Isometric/floorCarpetEnd_W.png"
+  },
+  {
+   "name": "displayCaseSword_E",
+   "x": 144,
+   "y": 368,
+   "w": 86,
+   "h": 74,
+   "ox": -55,
+   "oy": -49,
+   "source": "kenney_isometricLibrary/Isometric/displayCaseSword_E.png"
+  },
+  {
+   "name": "displayCaseBooks_N",
+   "x": 912,
+   "y": 368,
+   "w": 86,
+   "h": 70,
+   "ox": -55,
+   "oy": -39,
+   "source": "kenney_isometricLibrary/Isometric/displayCaseBooks_N.png"
+  },
+  {
+   "name": "longTableDecoratedChairsBooks_N",
+   "x": 520,
+   "y": 536,
+   "w": 82,
+   "h": 60,
+   "ox": -45,
+   "oy": -32,
+   "source": "kenney_isometricLibrary/Isometric/longTableDecoratedChairsBooks_N.png"
+  },
+  {
+   "name": "longTableChairs_N",
+   "x": 616,
+   "y": 536,
+   "w": 80,
+   "h": 60,
+   "ox": -43,
+   "oy": -32,
+   "source": "kenney_isometricLibrary/Isometric/longTableChairs_N.png"
+  },
+  {
+   "name": "libraryChair_N",
+   "x": 616,
+   "y": 816,
+   "w": 30,
+   "h": 32,
+   "ox": -20,
+   "oy": -17,
+   "source": "kenney_isometricLibrary/Isometric/libraryChair_N.png"
+  },
+  {
+   "name": "bookStand_E",
+   "x": 112,
+   "y": 816,
+   "w": 34,
+   "h": 42,
+   "ox": -24,
+   "oy": -28,
+   "source": "kenney_isometricLibrary/Isometric/bookStand_E.png"
+  },
+  {
+   "name": "chestOpen_S",
+   "x": 680,
+   "y": 752,
+   "w": 45,
+   "h": 48,
+   "ox": -24,
+   "oy": -29,
+   "source": "kenney_isometricDungeon/Isometric/chestOpen_S.png"
+  },
+  {
+   "name": "chestClosed_E",
+   "x": 400,
+   "y": 816,
+   "w": 41,
+   "h": 35,
+   "ox": -24,
+   "oy": -16,
+   "source": "kenney_isometricDungeon/Isometric/chestClosed_E.png"
+  },
+  {
+   "name": "barrelsStacked_N",
+   "x": 416,
+   "y": 368,
+   "w": 89,
+   "h": 73,
+   "ox": -48,
+   "oy": -46,
+   "source": "kenney_isometricDungeon/Isometric/barrelsStacked_N.png"
+  },
+  {
+   "name": "barrels_N",
+   "x": 264,
+   "y": 616,
+   "w": 71,
+   "h": 58,
+   "ox": -40,
+   "oy": -30,
+   "source": "kenney_isometricDungeon/Isometric/barrels_N.png"
+  },
+  {
+   "name": "woodenCrates_E",
+   "x": 776,
+   "y": 752,
+   "w": 57,
+   "h": 47,
+   "ox": -34,
+   "oy": -28,
+   "source": "kenney_isometricDungeon/Isometric/woodenCrates_E.png"
+  },
+  {
+   "name": "woodenCrate_N",
+   "x": 240,
+   "y": 816,
+   "w": 44,
+   "h": 39,
+   "ox": -26,
+   "oy": -20,
+   "source": "kenney_isometricDungeon/Isometric/woodenCrate_N.png"
+  },
+  {
+   "name": "woodenPile_N",
+   "x": 424,
+   "y": 688,
+   "w": 76,
+   "h": 53,
+   "ox": -47,
+   "oy": -28,
+   "source": "kenney_isometricDungeon/Isometric/woodenPile_N.png"
+  },
+  {
+   "name": "barrels_E",
+   "x": 56,
+   "y": 688,
+   "w": 76,
+   "h": 55,
+   "ox": -46,
+   "oy": -33,
+   "source": "kenney_isometricDungeon/Isometric/barrels_E.png"
+  },
+  {
+   "name": "stoneWallCorner_N",
+   "x": 144,
+   "y": 8,
+   "w": 128,
+   "h": 119,
+   "ox": -64,
+   "oy": -77,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallCorner_N.png"
+  },
+  {
+   "name": "stoneWallCorner_S",
+   "x": 8,
+   "y": 8,
+   "w": 128,
+   "h": 120,
+   "ox": -64,
+   "oy": -102,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallCorner_S.png"
+  },
+  {
+   "name": "stoneWallColumn_N",
+   "x": 8,
+   "y": 264,
+   "w": 34,
+   "h": 94,
+   "ox": -17,
+   "oy": -52,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallColumn_N.png"
+  },
+  {
+   "name": "stoneWallColumn_E",
+   "x": 184,
+   "y": 264,
+   "w": 32,
+   "h": 94,
+   "ox": -64,
+   "oy": -76,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallColumn_E.png"
+  },
+  {
+   "name": "stoneWallColumn_S",
+   "x": 56,
+   "y": 264,
+   "w": 34,
+   "h": 94,
+   "ox": -17,
+   "oy": -100,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallColumn_S.png"
+  },
+  {
+   "name": "stoneWallColumn_W",
+   "x": 224,
+   "y": 264,
+   "w": 32,
+   "h": 94,
+   "ox": 32,
+   "oy": -76,
+   "source": "kenney_isometricDungeon/Isometric/stoneWallColumn_W.png"
+  },
+  {
+   "name": "Male_0_Idle0",
+   "x": 712,
+   "y": 456,
+   "w": 23,
+   "h": 67,
+   "ox": -11,
+   "oy": -64,
+   "source": "Characters/Male/Male_0_Idle0.png"
+  },
+  {
+   "name": "Male_0_Run0",
+   "x": 872,
+   "y": 456,
+   "w": 30,
+   "h": 66,
+   "ox": -15,
+   "oy": -63,
+   "source": "Characters/Male/Male_0_Run0.png"
+  },
+  {
+   "name": "Male_0_Run1",
+   "x": 248,
+   "y": 456,
+   "w": 39,
+   "h": 68,
+   "ox": -22,
+   "oy": -68,
+   "source": "Characters/Male/Male_0_Run1.png"
+  },
+  {
+   "name": "Male_0_Run2",
+   "x": 96,
+   "y": 536,
+   "w": 42,
+   "h": 64,
+   "ox": -24,
+   "oy": -69,
+   "source": "Characters/Male/Male_0_Run2.png"
+  },
+  {
+   "name": "Male_0_Run3",
+   "x": 136,
+   "y": 616,
+   "w": 35,
+   "h": 59,
+   "ox": -18,
+   "oy": -65,
+   "source": "Characters/Male/Male_0_Run3.png"
+  },
+  {
+   "name": "Male_0_Run4",
+   "x": 432,
+   "y": 536,
+   "w": 32,
+   "h": 62,
+   "ox": -13,
+   "oy": -61,
+   "source": "Characters/Male/Male_0_Run4.png"
+  },
+  {
+   "name": "Male_0_Run5",
+   "x": 296,
+   "y": 456,
+   "w": 32,
+   "h": 68,
+   "ox": -12,
+   "oy": -65,
+   "source": "Characters/Male/Male_0_Run5.png"
+  },
+  {
+   "name": "Male_0_Run6",
+   "x": 176,
+   "y": 456,
+   "w": 37,
+   "h": 69,
+   "ox": -18,
+   "oy": -69,
+   "source": "Characters/Male/Male_0_Run6.png"
+  },
+  {
+   "name": "Male_0_Run7",
+   "x": 8,
+   "y": 536,
+   "w": 40,
+   "h": 65,
+   "ox": -22,
+   "oy": -69,
+   "source": "Characters/Male/Male_0_Run7.png"
+  },
+  {
+   "name": "Male_0_Run8",
+   "x": 768,
+   "y": 616,
+   "w": 34,
+   "h": 57,
+   "ox": -16,
+   "oy": -65,
+   "source": "Characters/Male/Male_0_Run8.png"
+  },
+  {
+   "name": "Male_0_Run9",
+   "x": 8,
+   "y": 616,
+   "w": 28,
+   "h": 60,
+   "ox": -11,
+   "oy": -61,
+   "source": "Characters/Male/Male_0_Run9.png"
+  },
+  {
+   "name": "Male_1_Idle0",
+   "x": 224,
+   "y": 456,
+   "w": 13,
+   "h": 69,
+   "ox": -6,
+   "oy": -64,
+   "source": "Characters/Male/Male_1_Idle0.png"
+  },
+  {
+   "name": "Male_1_Run0",
+   "x": 672,
+   "y": 616,
+   "w": 38,
+   "h": 57,
+   "ox": -17,
+   "oy": -59,
+   "source": "Characters/Male/Male_1_Run0.png"
+  },
+  {
+   "name": "Male_1_Run1",
+   "x": 864,
+   "y": 616,
+   "w": 52,
+   "h": 56,
+   "ox": -28,
+   "oy": -63,
+   "source": "Characters/Male/Male_1_Run1.png"
+  },
+  {
+   "name": "Male_1_Run2",
+   "x": 872,
+   "y": 688,
+   "w": 56,
+   "h": 52,
+   "ox": -31,
+   "oy": -65,
+   "source": "Characters/Male/Male_1_Run2.png"
+  },
+  {
+   "name": "Male_1_Run3",
+   "x": 704,
+   "y": 536,
+   "w": 48,
+   "h": 60,
+   "ox": -23,
+   "oy": -61,
+   "source": "Characters/Male/Male_1_Run3.png"
+  },
+  {
+   "name": "Male_1_Run4",
+   "x": 520,
+   "y": 616,
+   "w": 35,
+   "h": 58,
+   "ox": -15,
+   "oy": -57,
+   "source": "Characters/Male/Male_1_Run4.png"
+  },
+  {
+   "name": "Male_1_Run5",
+   "x": 288,
+   "y": 536,
+   "w": 39,
+   "h": 62,
+   "ox": -16,
+   "oy": -61,
+   "source": "Characters/Male/Male_1_Run5.png"
+  },
+  {
+   "name": "Male_1_Run6",
+   "x": 344,
+   "y": 616,
+   "w": 52,
+   "h": 58,
+   "ox": -28,
+   "oy": -65,
+   "source": "Characters/Male/Male_1_Run6.png"
+  },
+  {
+   "name": "Male_1_Run7",
+   "x": 936,
+   "y": 688,
+   "w": 53,
+   "h": 52,
+   "ox": -31,
+   "oy": -65,
+   "source": "Characters/Male/Male_1_Run7.png"
+  },
+  {
+   "name": "Male_1_Run8",
+   "x": 616,
+   "y": 616,
+   "w": 45,
+   "h": 57,
+   "ox": -23,
+   "oy": -61,
+   "source": "Characters/Male/Male_1_Run8.png"
+  },
+  {
+   "name": "Male_1_Run9",
+   "x": 296,
+   "y": 688,
+   "w": 34,
+   "h": 54,
+   "ox": -16,
+   "oy": -56,
+   "source": "Characters/Male/Male_1_Run9.png"
+  },
+  {
+   "name": "Male_2_Idle0",
+   "x": 336,
+   "y": 456,
+   "w": 24,
+   "h": 68,
+   "ox": -12,
+   "oy": -63,
+   "source": "Characters/Male/Male_2_Idle0.png"
+  },
+  {
+   "name": "Male_2_Run0",
+   "x": 600,
+   "y": 752,
+   "w": 31,
+   "h": 50,
+   "ox": -13,
+   "oy": -54,
+   "source": "Characters/Male/Male_2_Run0.png"
+  },
+  {
+   "name": "Male_2_Run1",
+   "x": 944,
+   "y": 752,
+   "w": 39,
+   "h": 44,
+   "ox": -19,
+   "oy": -59,
+   "source": "Characters/Male/Male_2_Run1.png"
+  },
+  {
+   "name": "Male_2_Run2",
+   "x": 208,
+   "y": 752,
+   "w": 42,
+   "h": 51,
+   "ox": -22,
+   "oy": -60,
+   "source": "Characters/Male/Male_2_Run2.png"
+  },
+  {
+   "name": "Male_2_Run3",
+   "x": 816,
+   "y": 536,
+   "w": 37,
+   "h": 60,
+   "ox": -16,
+   "oy": -56,
+   "source": "Characters/Male/Male_2_Run3.png"
+  },
+  {
+   "name": "Male_2_Run4",
+   "x": 144,
+   "y": 688,
+   "w": 32,
+   "h": 55,
+   "ox": -11,
+   "oy": -52,
+   "source": "Characters/Male/Male_2_Run4.png"
+  },
+  {
+   "name": "Male_2_Run5",
+   "x": 752,
+   "y": 688,
+   "w": 31,
+   "h": 53,
+   "ox": -14,
+   "oy": -55,
+   "source": "Characters/Male/Male_2_Run5.png"
+  },
+  {
+   "name": "Male_2_Run6",
+   "x": 896,
+   "y": 752,
+   "w": 39,
+   "h": 45,
+   "ox": -22,
+   "oy": -60,
+   "source": "Characters/Male/Male_2_Run6.png"
+  },
+  {
+   "name": "Male_2_Run7",
+   "x": 648,
+   "y": 688,
+   "w": 44,
+   "h": 53,
+   "ox": -26,
+   "oy": -60,
+   "source": "Characters/Male/Male_2_Run7.png"
+  },
+  {
+   "name": "Male_2_Run8",
+   "x": 88,
+   "y": 616,
+   "w": 37,
+   "h": 59,
+   "ox": -19,
+   "oy": -56,
+   "source": "Characters/Male/Male_2_Run8.png"
+  },
+  {
+   "name": "Male_2_Run9",
+   "x": 704,
+   "y": 688,
+   "w": 33,
+   "h": 53,
+   "ox": -15,
+   "oy": -52,
+   "source": "Characters/Male/Male_2_Run9.png"
+  },
+  {
+   "name": "Male_3_Idle0",
+   "x": 56,
+   "y": 536,
+   "w": 29,
+   "h": 65,
+   "ox": -14,
+   "oy": -63,
+   "source": "Characters/Male/Male_3_Idle0.png"
+  },
+  {
+   "name": "Male_3_Run0",
+   "x": 736,
+   "y": 752,
+   "w": 27,
+   "h": 48,
+   "ox": -13,
+   "oy": -52,
+   "source": "Characters/Male/Male_3_Run0.png"
+  },
+  {
+   "name": "Male_3_Run1",
+   "x": 200,
+   "y": 816,
+   "w": 26,
+   "h": 40,
+   "ox": -13,
+   "oy": -57,
+   "source": "Characters/Male/Male_3_Run1.png"
+  },
+  {
+   "name": "Male_3_Run2",
+   "x": 408,
+   "y": 752,
+   "w": 27,
+   "h": 51,
+   "ox": -14,
+   "oy": -58,
+   "source": "Characters/Male/Male_3_Run2.png"
+  },
+  {
+   "name": "Male_3_Run3",
+   "x": 224,
+   "y": 616,
+   "w": 27,
+   "h": 59,
+   "ox": -14,
+   "oy": -53,
+   "source": "Characters/Male/Male_3_Run3.png"
+  },
+  {
+   "name": "Male_3_Run4",
+   "x": 48,
+   "y": 752,
+   "w": 29,
+   "h": 52,
+   "ox": -14,
+   "oy": -49,
+   "source": "Characters/Male/Male_3_Run4.png"
+  },
+  {
+   "name": "Male_3_Run5",
+   "x": 640,
+   "y": 752,
+   "w": 28,
+   "h": 49,
+   "ox": -14,
+   "oy": -53,
+   "source": "Characters/Male/Male_3_Run5.png"
+  },
+  {
+   "name": "Male_3_Run6",
+   "x": 160,
+   "y": 816,
+   "w": 29,
+   "h": 42,
+   "ox": -14,
+   "oy": -57,
+   "source": "Characters/Male/Male_3_Run6.png"
+  },
+  {
+   "name": "Male_3_Run7",
+   "x": 832,
+   "y": 688,
+   "w": 29,
+   "h": 53,
+   "ox": -14,
+   "oy": -57,
+   "source": "Characters/Male/Male_3_Run7.png"
+  },
+  {
+   "name": "Male_3_Run8",
+   "x": 952,
+   "y": 536,
+   "w": 30,
+   "h": 60,
+   "ox": -15,
+   "oy": -54,
+   "source": "Characters/Male/Male_3_Run8.png"
+  },
+  {
+   "name": "Male_3_Run9",
+   "x": 8,
+   "y": 752,
+   "w": 30,
+   "h": 52,
+   "ox": -15,
+   "oy": -49,
+   "source": "Characters/Male/Male_3_Run9.png"
+  },
+  {
+   "name": "Male_4_Idle0",
+   "x": 744,
+   "y": 456,
+   "w": 23,
+   "h": 67,
+   "ox": -12,
+   "oy": -63,
+   "source": "Characters/Male/Male_4_Idle0.png"
+  },
+  {
+   "name": "Male_4_Run0",
+   "x": 792,
+   "y": 688,
+   "w": 30,
+   "h": 53,
+   "ox": -15,
+   "oy": -55,
+   "source": "Characters/Male/Male_4_Run0.png"
+  },
+  {
+   "name": "Male_4_Run1",
+   "x": 848,
+   "y": 752,
+   "w": 39,
+   "h": 47,
+   "ox": -17,
+   "oy": -60,
+   "source": "Characters/Male/Male_4_Run1.png"
+  },
+  {
+   "name": "Male_4_Run2",
+   "x": 264,
+   "y": 752,
+   "w": 42,
+   "h": 51,
+   "ox": -18,
+   "oy": -61,
+   "source": "Characters/Male/Male_4_Run2.png"
+  },
+  {
+   "name": "Male_4_Run3",
+   "x": 568,
+   "y": 616,
+   "w": 35,
+   "h": 58,
+   "ox": -17,
+   "oy": -55,
+   "source": "Characters/Male/Male_4_Run3.png"
+  },
+  {
+   "name": "Male_4_Run4",
+   "x": 344,
+   "y": 688,
+   "w": 32,
+   "h": 54,
+   "ox": -19,
+   "oy": -52,
+   "source": "Characters/Male/Male_4_Run4.png"
+  },
+  {
+   "name": "Male_4_Run5",
+   "x": 560,
+   "y": 752,
+   "w": 32,
+   "h": 50,
+   "ox": -20,
+   "oy": -54,
+   "source": "Characters/Male/Male_4_Run5.png"
+  },
+  {
+   "name": "Male_4_Run6",
+   "x": 8,
+   "y": 816,
+   "w": 37,
+   "h": 44,
+   "ox": -19,
+   "oy": -58,
+   "source": "Characters/Male/Male_4_Run6.png"
+  },
+  {
+   "name": "Male_4_Run7",
+   "x": 248,
+   "y": 688,
+   "w": 40,
+   "h": 54,
+   "ox": -18,
+   "oy": -59,
+   "source": "Characters/Male/Male_4_Run7.png"
+  },
+  {
+   "name": "Male_4_Run8",
+   "x": 472,
+   "y": 536,
+   "w": 33,
+   "h": 61,
+   "ox": -18,
+   "oy": -56,
+   "source": "Characters/Male/Male_4_Run8.png"
+  },
+  {
+   "name": "Male_4_Run9",
+   "x": 384,
+   "y": 688,
+   "w": 28,
+   "h": 54,
+   "ox": -17,
+   "oy": -51,
+   "source": "Characters/Male/Male_4_Run9.png"
+  },
+  {
+   "name": "Male_5_Idle0",
+   "x": 368,
+   "y": 456,
+   "w": 13,
+   "h": 68,
+   "ox": -7,
+   "oy": -64,
+   "source": "Characters/Male/Male_5_Idle0.png"
+  },
+  {
+   "name": "Male_5_Run0",
+   "x": 336,
+   "y": 536,
+   "w": 38,
+   "h": 62,
+   "ox": -21,
+   "oy": -60,
+   "source": "Characters/Male/Male_5_Run0.png"
+  },
+  {
+   "name": "Male_5_Run1",
+   "x": 408,
+   "y": 616,
+   "w": 52,
+   "h": 58,
+   "ox": -24,
+   "oy": -64,
+   "source": "Characters/Male/Male_5_Run1.png"
+  },
+  {
+   "name": "Male_5_Run2",
+   "x": 88,
+   "y": 752,
+   "w": 56,
+   "h": 51,
+   "ox": -25,
+   "oy": -65,
+   "source": "Characters/Male/Male_5_Run2.png"
+  },
+  {
+   "name": "Male_5_Run3",
+   "x": 928,
+   "y": 616,
+   "w": 47,
+   "h": 56,
+   "ox": -24,
+   "oy": -60,
+   "source": "Characters/Male/Male_5_Run3.png"
+  },
+  {
+   "name": "Male_5_Run4",
+   "x": 8,
+   "y": 688,
+   "w": 35,
+   "h": 56,
+   "ox": -20,
+   "oy": -57,
+   "source": "Characters/Male/Male_5_Run4.png"
+  },
+  {
+   "name": "Male_5_Run5",
+   "x": 472,
+   "y": 616,
+   "w": 39,
+   "h": 58,
+   "ox": -23,
+   "oy": -59,
+   "source": "Characters/Male/Male_5_Run5.png"
+  },
+  {
+   "name": "Male_5_Run6",
+   "x": 184,
+   "y": 688,
+   "w": 52,
+   "h": 54,
+   "ox": -24,
+   "oy": -63,
+   "source": "Characters/Male/Male_5_Run6.png"
+  },
+  {
+   "name": "Male_5_Run7",
+   "x": 584,
+   "y": 688,
+   "w": 53,
+   "h": 53,
+   "ox": -22,
+   "oy": -63,
+   "source": "Characters/Male/Male_5_Run7.png"
+  },
+  {
+   "name": "Male_5_Run8",
+   "x": 760,
+   "y": 536,
+   "w": 45,
+   "h": 60,
+   "ox": -22,
+   "oy": -60,
+   "source": "Characters/Male/Male_5_Run8.png"
+  },
+  {
+   "name": "Male_5_Run9",
+   "x": 816,
+   "y": 616,
+   "w": 34,
+   "h": 57,
+   "ox": -18,
+   "oy": -55,
+   "source": "Characters/Male/Male_5_Run9.png"
+  },
+  {
+   "name": "Male_6_Idle0",
+   "x": 952,
+   "y": 456,
+   "w": 24,
+   "h": 66,
+   "ox": -12,
+   "oy": -64,
+   "source": "Characters/Male/Male_6_Idle0.png"
+  },
+  {
+   "name": "Male_6_Run0",
+   "x": 56,
+   "y": 456,
+   "w": 31,
+   "h": 70,
+   "ox": -18,
+   "oy": -64,
+   "source": "Characters/Male/Male_6_Run0.png"
+  },
+  {
+   "name": "Male_6_Run1",
+   "x": 8,
+   "y": 456,
+   "w": 39,
+   "h": 70,
+   "ox": -20,
+   "oy": -69,
+   "source": "Characters/Male/Male_6_Run1.png"
+  },
+  {
+   "name": "Male_6_Run2",
+   "x": 776,
+   "y": 456,
+   "w": 42,
+   "h": 66,
+   "ox": -20,
+   "oy": -70,
+   "source": "Characters/Male/Male_6_Run2.png"
+  },
+  {
+   "name": "Male_6_Run3",
+   "x": 720,
+   "y": 616,
+   "w": 37,
+   "h": 57,
+   "ox": -21,
+   "oy": -65,
+   "source": "Characters/Male/Male_6_Run3.png"
+  },
+  {
+   "name": "Male_6_Run4",
+   "x": 912,
+   "y": 536,
+   "w": 32,
+   "h": 60,
+   "ox": -21,
+   "oy": -61,
+   "source": "Characters/Male/Male_6_Run4.png"
+  },
+  {
+   "name": "Male_6_Run5",
+   "x": 832,
+   "y": 456,
+   "w": 31,
+   "h": 66,
+   "ox": -17,
+   "oy": -64,
+   "source": "Characters/Male/Male_6_Run5.png"
+  },
+  {
+   "name": "Male_6_Run6",
+   "x": 664,
+   "y": 456,
+   "w": 39,
+   "h": 67,
+   "ox": -17,
+   "oy": -68,
+   "source": "Characters/Male/Male_6_Run6.png"
+  },
+  {
+   "name": "Male_6_Run7",
+   "x": 232,
+   "y": 536,
+   "w": 44,
+   "h": 62,
+   "ox": -18,
+   "oy": -68,
+   "source": "Characters/Male/Male_6_Run7.png"
+  },
+  {
+   "name": "Male_6_Run8",
+   "x": 864,
+   "y": 536,
+   "w": 37,
+   "h": 60,
+   "ox": -18,
+   "oy": -65,
+   "source": "Characters/Male/Male_6_Run8.png"
+  },
+  {
+   "name": "Male_6_Run9",
+   "x": 384,
+   "y": 536,
+   "w": 33,
+   "h": 62,
+   "ox": -18,
+   "oy": -60,
+   "source": "Characters/Male/Male_6_Run9.png"
+  },
+  {
+   "name": "Male_7_Idle0",
+   "x": 912,
+   "y": 456,
+   "w": 29,
+   "h": 66,
+   "ox": -15,
+   "oy": -65,
+   "source": "Characters/Male/Male_7_Idle0.png"
+  },
+  {
+   "name": "Male_7_Run0",
+   "x": 520,
+   "y": 368,
+   "w": 27,
+   "h": 73,
+   "ox": -14,
+   "oy": -66,
+   "source": "Characters/Male/Male_7_Run0.png"
+  },
+  {
+   "name": "Male_7_Run1",
+   "x": 560,
+   "y": 368,
+   "w": 26,
+   "h": 73,
+   "ox": -13,
+   "oy": -70,
+   "source": "Characters/Male/Male_7_Run1.png"
+  },
+  {
+   "name": "Male_7_Run2",
+   "x": 600,
+   "y": 368,
+   "w": 27,
+   "h": 72,
+   "ox": -13,
+   "oy": -72,
+   "source": "Characters/Male/Male_7_Run2.png"
+  },
+  {
+   "name": "Male_7_Run3",
+   "x": 48,
+   "y": 616,
+   "w": 27,
+   "h": 60,
+   "ox": -13,
+   "oy": -67,
+   "source": "Characters/Male/Male_7_Run3.png"
+  },
+  {
+   "name": "Male_7_Run4",
+   "x": 192,
+   "y": 536,
+   "w": 29,
+   "h": 63,
+   "ox": -15,
+   "oy": -63,
+   "source": "Characters/Male/Male_7_Run4.png"
+  },
+  {
+   "name": "Male_7_Run5",
+   "x": 136,
+   "y": 456,
+   "w": 28,
+   "h": 70,
+   "ox": -14,
+   "oy": -67,
+   "source": "Characters/Male/Male_7_Run5.png"
+  },
+  {
+   "name": "Male_7_Run6",
+   "x": 240,
+   "y": 368,
+   "w": 29,
+   "h": 74,
+   "ox": -15,
+   "oy": -71,
+   "source": "Characters/Male/Male_7_Run6.png"
+  },
+  {
+   "name": "Male_7_Run7",
+   "x": 96,
+   "y": 456,
+   "w": 29,
+   "h": 70,
+   "ox": -15,
+   "oy": -71,
+   "source": "Characters/Male/Male_7_Run7.png"
+  },
+  {
+   "name": "Male_7_Run8",
+   "x": 184,
+   "y": 616,
+   "w": 30,
+   "h": 59,
+   "ox": -15,
+   "oy": -67,
+   "source": "Characters/Male/Male_7_Run8.png"
+  },
+  {
+   "name": "Male_7_Run9",
+   "x": 152,
+   "y": 536,
+   "w": 30,
+   "h": 63,
+   "ox": -15,
+   "oy": -62,
+   "source": "Characters/Male/Male_7_Run9.png"
+  }
+ ]
+}
