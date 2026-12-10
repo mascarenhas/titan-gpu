@@ -1,0 +1,460 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  LUA_RELEASE: v5.5.1-1
+  LUAROCKS_VERSION: "3.13.0"
+  TITAN_SERIES: "0.6"
+  CUI_SERIES: "0.3"
+  TITAN_BUILD_PROFILE: validation
+
+jobs:
+  linux:
+    name: Linux x64 + Browser (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENSSL_MODE: system
+      TITAN_JOBS: "4"
+      LIBGL_ALWAYS_SOFTWARE: "1"
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install build and graphics prerequisites
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+            build-essential ca-certificates curl git libreadline-dev libssl-dev pkg-config unzip \
+            libegl-dev libgl-dev libgbm-dev libgl1-mesa-dri mesa-vulkan-drivers \
+            libx11-dev libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols \
+            xvfb xauth cage clang
+          echo "TITAN_PREFIX=$RUNNER_TEMP/titan-sdk" >> "$GITHUB_ENV"
+
+      - name: Resolve latest Titan and titan-cui rocks
+        id: rocks
+        run: &resolve-rocks |
+          set -euo pipefail
+          manifest=$(curl -fsSL --compressed --retry 3 https://luarocks.org/manifest-5.5)
+          titan_ver=$(printf '%s' "$manifest" | TITAN_SERIES="$TITAN_SERIES" ROCK_NAME=titan \
+            perl .github/scripts/resolve-titan-rock.pl | tr -d '\r')
+          cui_ver=$(printf '%s' "$manifest" | TITAN_SERIES="$CUI_SERIES" ROCK_NAME=titan-cui \
+            perl .github/scripts/resolve-titan-rock.pl | tr -d '\r')
+          [[ $titan_ver =~ ^[0-9]+(\.[0-9]+)+-[0-9]+$ ]]
+          [[ $cui_ver =~ ^[0-9]+(\.[0-9]+)+-[0-9]+$ ]]
+          echo "Resolved: titan $titan_ver, titan-cui $cui_ver"
+          output_file=$GITHUB_OUTPUT
+          if command -v cygpath >/dev/null 2>&1; then
+            output_file=$(cygpath -u "$output_file")
+          fi
+          {
+            echo "titan=$titan_ver"
+            echo "cui=$cui_ver"
+          } >> "$output_file"
+
+      - name: Identify native toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          {
+            cat /etc/os-release
+            cc --version
+            dpkg-query -W -f='${Package} ${Version}\n' libc6-dev libreadline-dev libssl-dev
+            printf '%s\n' "$TITAN_PREFIX"
+          } | tee "$RUNNER_TEMP/titan-toolchain"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/titan-toolchain" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Titan + titan-cui SDK
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TITAN_PREFIX }}
+          key: titan-gpu-sdk-v1-ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-lua-${{ env.LUA_RELEASE }}-lr-${{ env.LUAROCKS_VERSION }}-titan-${{ steps.rocks.outputs.titan }}-cui-${{ steps.rocks.outputs.cui }}-tc-${{ steps.toolchain.outputs.digest }}
+
+      - name: Build Lua, LuaRocks, Titan, and titan-cui
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        env:
+          TITAN_ROCK_VERSION: ${{ steps.rocks.outputs.titan }}
+          CUI_ROCK_VERSION: ${{ steps.rocks.outputs.cui }}
+        run: |
+          set -euo pipefail
+          sources="$RUNNER_TEMP/titan-sources"
+          mkdir -p "$sources/lua"
+          cd "$sources"
+          curl -fL --retry 3 -o lua.tar.gz \
+            "https://github.com/mascarenhas/lua-5.5.1/archive/refs/tags/$LUA_RELEASE.tar.gz"
+          tar -xzf lua.tar.gz --strip-components=1 -C lua
+          make -C lua -j4 linux-readline PREFIX="$TITAN_PREFIX" \
+            MYCFLAGS='-O2 -fno-lto' MYLDFLAGS='-O2 -fno-lto'
+          make -C lua install PREFIX="$TITAN_PREFIX"
+          curl -fL --retry 3 -o luarocks.tar.gz \
+            "https://luarocks.org/releases/luarocks-$LUAROCKS_VERSION.tar.gz"
+          tar -xzf luarocks.tar.gz
+          (cd "luarocks-$LUAROCKS_VERSION" &&
+            ./configure --prefix="$TITAN_PREFIX" --rocks-tree="$TITAN_PREFIX" \
+              --with-lua="$TITAN_PREFIX" --force-config &&
+            make LUA_DIR="$TITAN_PREFIX" &&
+            make install LUA_DIR="$TITAN_PREFIX")
+          PATH="$TITAN_PREFIX/bin:$PATH" "$TITAN_PREFIX/bin/luarocks" \
+            --tree="$TITAN_PREFIX" install titan "$TITAN_ROCK_VERSION"
+          PATH="$TITAN_PREFIX/bin:$PATH" "$TITAN_PREFIX/bin/luarocks" \
+            --tree="$TITAN_PREFIX" install titan-cui "$CUI_ROCK_VERSION"
+
+      - name: Validate native SDK
+        run: &validate-unix-sdk |
+          set -euo pipefail
+          test -x "$TITAN_PREFIX/bin/titanc"
+          test -s "$TITAN_PREFIX/lib/titan/0.6/titan.a"
+          test -s "$TITAN_PREFIX/lib/titan/0.6/cui.so"
+          test "$("$TITAN_PREFIX/bin/titanc" --print-root)" = "$TITAN_PREFIX"
+          echo "$TITAN_PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Save native SDK cache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TITAN_PREFIX }}
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+
+      - name: Build, lint, audit, and native conformance (Core + ES on llvmpipe)
+        run: |
+          make build lint audit-linux examples consumer
+          make test API=core,es
+          make cui-test DISPLAYS=x11,wayland
+
+      - name: Install browser toolchain (wasi-sdk 34, Binaryen 133, Node 26, headless Chrome)
+        run: |
+          set -euo pipefail
+          tools=$RUNNER_TEMP/browser-tools
+          mkdir -p "$tools"
+          curl -fL --retry 3 -o "$tools/wasi-sdk.tar.gz" \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          tar -xzf "$tools/wasi-sdk.tar.gz" -C "$tools"
+          curl -fL --retry 3 -o "$tools/binaryen.tar.gz" \
+            https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
+          tar -xzf "$tools/binaryen.tar.gz" -C "$tools"
+          {
+            echo "WASI_SDK_PATH=$tools/wasi-sdk-34.0-x86_64-linux"
+            echo "BINARYEN_ROOT=$tools/binaryen-version_133"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Node 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install headless Chrome
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          path=$(npx --yes @puppeteer/browsers install chrome-headless-shell@stable --path "$RUNNER_TEMP/chrome" \
+            | awk '{ print $NF }' | tail -1)
+          test -x "$path"
+          {
+            echo "TITAN_CHROME=$path"
+            echo "TITAN_NODE=$(command -v node)"
+          } >> "$GITHUB_ENV"
+
+      - name: Allow Chrome user-namespace sandbox on CI host
+        run: |
+          set -euo pipefail
+          key=kernel.apparmor_restrict_unprivileged_userns
+          state=$(sysctl -n "$key" 2>/dev/null || true)
+          if [ -n "$state" ] && [ "$state" != "0" ]; then
+            sudo sysctl -w "$key=0"
+          fi
+          profile=$(mktemp -d "$RUNNER_TEMP/chrome-sandbox-check.XXXXXX")
+          trap 'rm -rf "$profile"' EXIT
+          "$TITAN_CHROME" --headless --disable-gpu --no-first-run \
+            --no-default-browser-check --user-data-dir="$profile" \
+            --dump-dom 'data:text/html,<p id=sandbox>ok</p>' | grep -q 'id="sandbox"'
+
+      - name: Install titan-browser and titan-cui-browser rocks
+        env:
+          TITAN_ROCK_VERSION: ${{ steps.rocks.outputs.titan }}
+          CUI_ROCK_VERSION: ${{ steps.rocks.outputs.cui }}
+        run: |
+          luarocks --tree="$TITAN_PREFIX" install titan-browser "$TITAN_ROCK_VERSION"
+          luarocks --tree="$TITAN_PREFIX" install titan-cui-browser "$CUI_ROCK_VERSION"
+
+      - name: Browser provider, grants, Chromium WebGL2 conformance, and doc-check
+        run: |
+          make gen-check
+          make browser lint-browser
+          make browser-test CUI_WEBGL="$TITAN_PREFIX/lib/titan-browser/0.6/cui/cui-webgl.bindings.mjs"
+          make doc-check
+
+      - name: Dual-rock package smoke (native + browser)
+        env:
+          GPU_SMOKE_BROWSER: "1"
+        run: bash .github/scripts/package-smoke.sh "$RUNNER_TEMP/gpu-package-smoke"
+
+  macos:
+    name: macOS arm64 (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENSSL_MODE: system
+      TITAN_JOBS: "3"
+
+    steps:
+      - name: Install build prerequisites
+        run: |
+          brew install make openssl@3 pkgconf readline
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          {
+            echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
+            echo "TMPDIR=$(mktemp -d /private/tmp/gpu-ci.XXXXXX)"
+            echo "TITAN_PREFIX=$RUNNER_TEMP/titan-sdk"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve latest Titan and titan-cui rocks
+        id: rocks
+        run: *resolve-rocks
+
+      - name: Identify native toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          {
+            sw_vers
+            cc --version
+            xcrun --show-sdk-path
+            make --version
+            brew list --versions make openssl@3 pkgconf readline
+            printf '%s\n' "$TITAN_PREFIX"
+          } | tee "$RUNNER_TEMP/titan-toolchain"
+          echo "digest=$(shasum -a 256 "$RUNNER_TEMP/titan-toolchain" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Titan + titan-cui SDK
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TITAN_PREFIX }}
+          key: titan-gpu-sdk-v1-macos-15-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-lua-${{ env.LUA_RELEASE }}-lr-${{ env.LUAROCKS_VERSION }}-titan-${{ steps.rocks.outputs.titan }}-cui-${{ steps.rocks.outputs.cui }}-tc-${{ steps.toolchain.outputs.digest }}
+
+      - name: Build Lua, LuaRocks, Titan, and titan-cui
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        env:
+          TITAN_ROCK_VERSION: ${{ steps.rocks.outputs.titan }}
+          CUI_ROCK_VERSION: ${{ steps.rocks.outputs.cui }}
+        run: |
+          set -euo pipefail
+          readline=$(brew --prefix readline)
+          sources="$RUNNER_TEMP/titan-sources"
+          mkdir -p "$sources/lua"
+          cd "$sources"
+          curl -fL --retry 3 -o lua.tar.gz \
+            "https://github.com/mascarenhas/lua-5.5.1/archive/refs/tags/$LUA_RELEASE.tar.gz"
+          tar -xzf lua.tar.gz --strip-components=1 -C lua
+          make -C lua -j3 macosx PREFIX="$TITAN_PREFIX" \
+            MYCFLAGS="-O2 -fno-lto -I$readline/include" \
+            MYLDFLAGS="-O2 -fno-lto -L$readline/lib"
+          make -C lua install PREFIX="$TITAN_PREFIX"
+          curl -fL --retry 3 -o luarocks.tar.gz \
+            "https://luarocks.org/releases/luarocks-$LUAROCKS_VERSION.tar.gz"
+          tar -xzf luarocks.tar.gz
+          (cd "luarocks-$LUAROCKS_VERSION" &&
+            ./configure --prefix="$TITAN_PREFIX" --rocks-tree="$TITAN_PREFIX" \
+              --with-lua="$TITAN_PREFIX" --force-config &&
+            make LUA_DIR="$TITAN_PREFIX" &&
+            make install LUA_DIR="$TITAN_PREFIX")
+          PATH="$TITAN_PREFIX/bin:$PATH" "$TITAN_PREFIX/bin/luarocks" \
+            --tree="$TITAN_PREFIX" install titan "$TITAN_ROCK_VERSION"
+          PATH="$TITAN_PREFIX/bin:$PATH" "$TITAN_PREFIX/bin/luarocks" \
+            --tree="$TITAN_PREFIX" install titan-cui "$CUI_ROCK_VERSION"
+
+      - name: Validate native SDK
+        run: *validate-unix-sdk
+
+      - name: Save native SDK cache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TITAN_PREFIX }}
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+
+      - name: Build, lint, examples, consumer, and rock smoke
+        run: |
+          make build lint examples consumer cui-tests
+          bash .github/scripts/package-smoke.sh "$RUNNER_TEMP/gpu-package-smoke"
+
+  windows:
+    name: Windows x64 CLANG64 (windows-2025-vs2026)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+        working-directory: C:/gpu-ci
+    env:
+      OPENSSL_MODE: system
+      TITAN_JOBS: "4"
+      TITAN_PREFIX: C:/titan-sdk
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            git make unzip mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-make mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-openssl mingw-w64-clang-x86_64-pkgconf
+
+      - name: Stage checkout on local NTFS
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          test ! -e /c/gpu-ci
+          cp -a . /c/gpu-ci
+
+      - name: Resolve latest Titan and titan-cui rocks
+        id: rocks
+        run: *resolve-rocks
+
+      - name: Identify CLANG64 toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          digest=$({
+            cygpath -m "$TITAN_PREFIX"
+            cygpath -m /clang64
+            uname -r
+            pacman -Q
+            sha256sum .github/scripts/lua-5.5.1-windows.rc .github/scripts/lua-5.5.1-windows.manifest
+          } | tee /tmp/titan-windows-toolchain | sha256sum | cut -d' ' -f1)
+          echo "digest=$digest" >> "$(cygpath -u "$GITHUB_OUTPUT")"
+
+      - name: Restore Titan + titan-cui SDK
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/titan-sdk
+          key: titan-gpu-sdk-v1-windows-2025-vs2026-${{ runner.arch }}-CLANG64-${{ env.TITAN_BUILD_PROFILE }}-lua-${{ env.LUA_RELEASE }}-lr-${{ env.LUAROCKS_VERSION }}-titan-${{ steps.rocks.outputs.titan }}-cui-${{ steps.rocks.outputs.cui }}-tc-${{ steps.toolchain.outputs.digest }}
+
+      - name: Build Lua, LuaRocks, Titan, and titan-cui
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        working-directory: C:/
+        env:
+          TITAN_ROCK_VERSION: ${{ steps.rocks.outputs.titan }}
+          CUI_ROCK_VERSION: ${{ steps.rocks.outputs.cui }}
+        run: |
+          set -euo pipefail
+          unset LD
+          sdk=$(cygpath -u "$TITAN_PREFIX")
+          win_prefix=$(cygpath -m "$TITAN_PREFIX")
+          export PATH="$sdk/bin:/clang64/bin:$PATH"
+          sources=/c/titan-src
+          tmp_dir=/c/titan-tmp
+          mkdir -p "$sources/lua" "$sources/luarocks" "$tmp_dir" "$sdk/etc/luarocks"
+          cd "$sources"
+          curl -fL --retry 3 -o lua.tar.gz \
+            "https://github.com/mascarenhas/lua-5.5.1/archive/refs/tags/$LUA_RELEASE.tar.gz"
+          tar -xzf lua.tar.gz --strip-components=1 -C lua
+          host_flags='-O2 -fno-lto'
+          lua_cflags='-O2 -fno-lto -Wall -Wextra'
+          llvm-rc -FO "$(cygpath -m "$sources/lua/src/lua-windows.res")" \
+            "$(cygpath -m /c/gpu-ci/.github/scripts/lua-5.5.1-windows.rc)"
+          mingw32-make -j1 -C "$(cygpath -m "$sources/lua/src")" mingw \
+            PREFIX="$win_prefix" \
+            CC="clang.exe -std=c99" \
+            CFLAGS="$lua_cflags -DLUA_BUILD_AS_DLL" \
+            MYLDFLAGS="$host_flags -Xlinker --no-insert-timestamp" \
+            MYDLLFLAGS="$host_flags -Xlinker --no-insert-timestamp" \
+            LUA_IMPLIB=liblua55.a MYLUAOBJS=lua-windows.res MINGW_STRIP=
+          mingw32-make -C "$(cygpath -m "$sources/lua")" install PREFIX="$win_prefix"
+          curl -fL --retry 3 -o "luarocks-$LUAROCKS_VERSION-windows-64.zip" \
+            "https://luarocks.github.io/luarocks/releases/luarocks-$LUAROCKS_VERSION-windows-64.zip"
+          unzip -o -q "luarocks-$LUAROCKS_VERSION-windows-64.zip" -d "$sources/luarocks"
+          TITAN_LUA_PREFIX="$win_prefix" \
+            CC="clang.exe" AR="llvm-ar" RANLIB="llvm-ranlib" ROCK_MAKE="mingw32-make" \
+            COMPILER_DEPS_CFLAGS="$host_flags" COMPILER_DEPS_LDFLAGS="$host_flags" \
+            MSYS2_ARG_CONV_EXCL='*' \
+            "$sdk/bin/lua.exe" -E - <<'LUA'
+          local prefix = assert(os.getenv('TITAN_LUA_PREFIX'))
+          local file = assert(io.open(prefix .. '/etc/luarocks/config-5.5.lua', 'w'))
+          local function setting(name, value)
+            assert(file:write(name, ' = ', string.format('%q', value), ',\n'))
+          end
+          assert(file:write('lua_version = "5.5"\nfs_use_modules = true\ncmake_generator = "Ninja"\nrocks_trees = { ', string.format('%q', prefix), ' }\n'))
+          assert(file:write('variables = {\n'))
+          for name, value in pairs {
+            LUA = prefix .. '/bin/lua.exe', LUA_DIR = prefix,
+            LUA_BINDIR = prefix .. '/bin', LUA_INCDIR = prefix .. '/include',
+            LUA_LIBDIR = prefix .. '/lib', LUALIB = 'liblua55.a',
+            CC = 'clang.exe', LD = 'clang.exe', AR = 'llvm-ar', RANLIB = 'llvm-ranlib',
+            MAKE = 'mingw32-make', CFLAGS = os.getenv('COMPILER_DEPS_CFLAGS') or '-O2',
+            LDFLAGS = os.getenv('COMPILER_DEPS_LDFLAGS') or '', LIBFLAG = '-shared',
+          } do setting('  ' .. name, value) end
+          assert(file:write('}\n'))
+          assert(file:close())
+          LUA
+          cp "$sources/luarocks/luarocks-$LUAROCKS_VERSION-windows-64/luarocks-admin.exe" "$sdk/bin/luarocks-admin.exe"
+          cp "$sources/luarocks/luarocks-$LUAROCKS_VERSION-windows-64/luarocks.exe" "$sdk/bin/luarocks.exe"
+          win_tmp=$(cygpath -w "$tmp_dir")
+          TEMP="$win_tmp" TMP="$win_tmp" CC="clang.exe" \
+            "$sdk/bin/luarocks.exe" --lua-version=5.5 --tree="$win_prefix" \
+            install titan "$TITAN_ROCK_VERSION"
+          TEMP="$win_tmp" TMP="$win_tmp" CC="clang.exe" \
+            "$sdk/bin/luarocks.exe" --lua-version=5.5 --tree="$win_prefix" \
+            install titan-cui "$CUI_ROCK_VERSION"
+
+      - name: Validate Windows SDK
+        run: |
+          set -euo pipefail
+          sdk=$(cygpath -u "$TITAN_PREFIX")
+          win_prefix=$(cygpath -m "$TITAN_PREFIX")
+          test -x "$sdk/bin/titanc.exe"
+          test -f "$sdk/lib/titan/0.6/titan.dll"
+          test -f "$sdk/lib/titan/0.6/cui.dll"
+          root=$("$sdk/bin/titanc.exe" --print-root | tr -d '\r')
+          test "$(cygpath -m "$root")" = "$win_prefix"
+
+      - name: Save Windows SDK cache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/titan-sdk
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+
+      - name: Build, lint, examples, consumer, and rock smoke
+        run: |
+          set -euo pipefail
+          unset LD
+          sdk=$(cygpath -u "$TITAN_PREFIX")
+          win_prefix=$(cygpath -m "$TITAN_PREFIX")
+          export PATH="$sdk/bin:/clang64/bin:$PATH"
+          make LUA="$win_prefix/bin/lua.exe" TITANC="$win_prefix/bin/titanc.exe" build lint examples consumer
+          bash .github/scripts/package-smoke.sh /c/gpu-package-smoke

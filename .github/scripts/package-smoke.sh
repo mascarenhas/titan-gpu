@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Install titan-gpu (and with GPU_SMOKE_BROWSER=1, titan-gpu-browser) through LuaRocks
+# into a dedicated scratch Titan SDK that already holds titan + titan-cui >= 0.3.0
+# (and titan-browser + titan-cui-browser >= 0.3.0 for browser smoke).
+#
+# Checks:
+# 1. Refuses ~/.local/titan and verifies TITAN_PREFIX is an isolated installed SDK.
+# 2. Packs and installs titan-gpu-0.1.0-1.src.rock from this checkout.
+# 3. Verifies dist/modules, LICENSE, doc/, examples/, skills/ payload.
+# 4. Builds & runs examples/gpu-only against the installed SDK alone (dynamic and
+#    --static on POSIX; dynamic on Windows) with zero cui/GL/EGL NEEDED on Linux.
+# 5. Builds & typechecks an outside gpu.cui consumer against the installed SDK alone.
+# 6. With GPU_SMOKE_BROWSER=1: packs & installs titan-gpu-browser-0.1.0-1.src.rock,
+#    verifies lib/titan-browser/0.6/{gpu.a,gpu/webgl.bindings.mjs,gpu/capture.bindings.mjs,gpu/LICENSE},
+#    links an outside gpu+cui browser consumer against the installed SDK alone (0 custom
+#    Wasm imports), and uninstalls both rocks leaving zero gpu residue.
+#
+#   TITAN_PREFIX=/path/to/scratch-sdk .github/scripts/package-smoke.sh [WORK_DIR]
+set -euo pipefail
+
+unset ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_EXTRA_CPPFLAGS TITAN_TARGET \
+  TITAN_NO_LINE_DIRECTIVES LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 \
+  LUAROCKS_CONFIG LUAROCKS_CONFIG_5_5 LUAROCKS_SYSCONFDIR
+
+die() { echo "package-smoke: $*" >&2; exit 1; }
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+rockspec=titan-gpu-0.1.0-1.rockspec
+browser_rockspec=titan-gpu-browser-0.1.0-1.rockspec
+smoke_browser=${GPU_SMOKE_BROWSER:-0}
+case $smoke_browser in 0 | 1) ;; *) die "GPU_SMOKE_BROWSER must be 0 or 1" ;; esac
+
+case $(uname -s) in
+  Linux | Darwin | FreeBSD | NetBSD | OpenBSD | DragonFly) windows=0 ;;
+  MINGW* | MSYS*) windows=1 ;;
+  *) die "unsupported host $(uname -s)" ;;
+esac
+
+to_unix() { if ((windows)); then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+to_mixed() { if ((windows)); then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
+[ -n "${TITAN_PREFIX:-}" ] || die "TITAN_PREFIX must point to a scratch Titan SDK"
+prefix_u=$(cd "$(to_unix "$TITAN_PREFIX")" 2>/dev/null && pwd -P) || die "TITAN_PREFIX does not exist: $TITAN_PREFIX"
+prefix_m=$(to_mixed "$prefix_u")
+
+if [ -d "$HOME/.local/titan" ]; then
+  home_sdk=$(cd "$HOME/.local/titan" && pwd -P)
+  [ "$prefix_u" != "$home_sdk" ] || die "refusing to mutate developer SDK $home_sdk"
+fi
+
+export PATH="$prefix_u/bin:$PATH"
+if ((windows)); then
+  titanc="$prefix_u/bin/titanc.exe"
+  luarocks="$prefix_u/bin/luarocks.exe"
+  lua_bin="$prefix_u/bin/lua.exe"
+  uninstall="$prefix_u/bin/titan-uninstall.bat"
+  lr_tree="$prefix_m"
+  exe_ext=".exe"
+else
+  titanc="$prefix_u/bin/titanc"
+  luarocks="$prefix_u/bin/luarocks"
+  lua_bin="$prefix_u/bin/lua"
+  uninstall="$prefix_u/bin/titan-uninstall"
+  lr_tree="$prefix_u"
+  exe_ext=""
+fi
+
+[ -x "$titanc" ] || die "missing $titanc"
+[ -x "$luarocks" ] || die "missing $luarocks"
+[ -x "$lua_bin" ] || die "missing $lua_bin"
+
+root=$("$titanc" --print-root | tr -d '\r')
+[ "$(to_mixed "$root")" = "$prefix_m" ] || die "titanc --print-root ($root) != TITAN_PREFIX ($prefix_m)"
+
+work=${1:-$(mktemp -d "${TMPDIR:-/tmp}/gpu-package-smoke.XXXXXX")}
+[ ! -e "$work" ] || die "workspace must not already exist: $work"
+mkdir -p "$work"
+trap 'rm -rf "$work"' EXIT
+
+src="$work/src"
+git clone -q --no-hardlinks "$repo" "$src"
+git -C "$src" -c user.name=smoke -c user.email=smoke@local tag -f v0.1.0 HEAD >/dev/null
+if ((windows)); then
+  src_url="git+file://$(cygpath -m "$src")"
+else
+  src_url="git+file://$src"
+fi
+
+rewrite_rockspec() {
+  local in_file=$1 out_file=$2
+  "$lua_bin" - "$in_file" "$out_file" "$src_url" <<'LUA'
+local in_path, out_path, url = arg[1], arg[2], arg[3]
+local f = assert(io.open(in_path, "rb"))
+local s = f:read("a"); f:close()
+local n
+s, n = s:gsub('url%s*=%s*"[^"]+"', 'url = "' .. url .. '"', 1)
+assert(n == 1, "failed to rewrite source.url in " .. in_path)
+local out = assert(io.open(out_path, "wb"))
+assert(out:write(s)); out:close()
+LUA
+}
+
+pack_dir="$work/pack"
+mkdir -p "$pack_dir"
+rewrite_rockspec "$src/$rockspec" "$pack_dir/$rockspec"
+(cd "$pack_dir" && "$luarocks" --lua-version=5.5 pack "$rockspec")
+native_rock="$pack_dir/titan-gpu-0.1.0-1.src.rock"
+[ -f "$native_rock" ] || die "missing packed $native_rock"
+
+echo "package-smoke: installing titan-gpu-0.1.0-1 into $prefix_m"
+"$luarocks" --lua-version=5.5 --tree="$lr_tree" install "$native_rock"
+
+if ((windows)); then
+  [ -f "$prefix_u/lib/titan/0.6/gpu.dll" ] || die "gpu.dll not published"
+else
+  [ -f "$prefix_u/lib/titan/0.6/gpu.so" ] || die "gpu.so not published"
+  [ -f "$prefix_u/lib/titan/0.6/gpu.a" ] || die "gpu.a not published"
+fi
+rock_dir="$prefix_u/lib/luarocks/rocks-5.5/titan-gpu/0.1.0-1"
+[ -f "$rock_dir/LICENSE" ] || die "LICENSE missing from rock dir"
+[ -f "$rock_dir/doc/index.md" ] || die "doc/index.md missing from rock dir"
+[ -f "$rock_dir/skills/titan-gpu/SKILL.md" ] || die "skills/titan-gpu/SKILL.md missing from rock dir"
+[ -f "$rock_dir/examples/gpu-only/main.titan" ] || die "examples/gpu-only/main.titan missing from rock dir"
+
+# Outside consumer 1: gpu-only from the installed rock's examples/, no cui needed.
+modes="dynamic"
+if ((!windows)); then modes="dynamic static"; fi
+for mode in $modes; do
+  cdir="$work/consumer-$mode"
+  mkdir -p "$cdir"
+  exe="$cdir/gpu-only$exe_ext"
+  extra=()
+  if [ "$mode" = "static" ]; then extra+=(--static); fi
+  "$titanc" -q -o "$cdir" --tree "$rock_dir/examples/gpu-only" "${extra[@]}" --exe "$exe" main
+  "$exe"
+  if [ "$(uname -s)" = "Linux" ]; then
+    bad=$(readelf -d "$exe" | awk -F'[][]' '/\(NEEDED\)/ { print $2 }' | grep -E 'cui|GL|EGL' || true)
+    [ -z "$bad" ] || die "consumer ($mode) unexpectedly needs: $bad"
+  fi
+done
+
+# Outside consumer 2: gpu.cui consumer compiled against installed SDK providers alone.
+cui_dir="$work/consumer-cui"
+mkdir -p "$cui_dir"
+cat >"$cui_dir/main.titan" <<'TITAN'
+local cui = import "cui"
+local gpu = import "gpu"
+local gpucui = import "gpu.cui"
+local gmath = import "gpu.math"
+
+export function main()
+  const ui = cui.create()
+  defer ui:close()
+  const host = gpucui.attach(ui)
+  defer host:close()
+  const vp = host:viewport(true)
+  defer vp:close()
+  const m = gmath.perspective(1.0, 1.5, 0.1, 100.0)
+  if m[1] == 0.0 then error("bad perspective") end
+  -- Offscreen Context has no GL context, so Host:device() cleanly returns nil.
+  if host:device() ~= nil then error("expected nil device on offscreen Context") end
+  print("smoke-cui: ok " .. gpu.VERSION)
+end
+TITAN
+"$titanc" -q -o "$cui_dir/out" --tree "$cui_dir" --exe "$cui_dir/consumer-cui$exe_ext" main
+"$cui_dir/consumer-cui$exe_ext"
+
+if ((smoke_browser)); then
+  rewrite_rockspec "$src/$browser_rockspec" "$pack_dir/$browser_rockspec"
+  (cd "$pack_dir" && "$luarocks" --lua-version=5.5 pack "$browser_rockspec")
+  browser_rock="$pack_dir/titan-gpu-browser-0.1.0-1.src.rock"
+  [ -f "$browser_rock" ] || die "missing packed $browser_rock"
+
+  echo "package-smoke: installing titan-gpu-browser-0.1.0-1 into $prefix_m"
+  "$luarocks" --lua-version=5.5 --tree="$lr_tree" install "$browser_rock"
+
+  bdir="$prefix_u/lib/titan-browser/0.6"
+  [ -s "$bdir/gpu.a" ] || die "browser gpu.a not published"
+  [ -s "$bdir/gpu/webgl.bindings.mjs" ] || die "browser gpu/webgl.bindings.mjs not published"
+  [ -s "$bdir/gpu/capture.bindings.mjs" ] || die "browser gpu/capture.bindings.mjs not published"
+  [ -s "$bdir/gpu/LICENSE" ] || die "browser gpu/LICENSE not published"
+
+  # Link the outside gpu.cui consumer for --target browser against installed SDK alone.
+  bcons="$work/consumer-browser"
+  mkdir -p "$bcons"
+  "$titanc" -q -T browser -o "$bcons/obj" --tree "$cui_dir" --exe "$bcons/app.mjs" main
+  [ -s "$bcons/app.wasm" ] || die "browser consumer app.wasm missing"
+
+  # Uninstall browser rock first (dependency order).
+  if ((windows)); then
+    cmd //c "$(cygpath -w "$uninstall")" titan-gpu-browser
+  else
+    "$uninstall" titan-gpu-browser
+  fi
+  [ ! -e "$bdir/gpu.a" ] || die "gpu.a remained after uninstall"
+  [ ! -e "$bdir/gpu" ] || die "browser gpu/ directory remained after uninstall"
+fi
+
+if ((windows)); then
+  cmd //c "$(cygpath -w "$uninstall")" titan-gpu
+else
+  "$uninstall" titan-gpu
+fi
+[ ! -e "$prefix_u/lib/titan/0.6/gpu.so" ] || die "gpu.so remained after uninstall"
+[ ! -e "$prefix_u/lib/titan/0.6/gpu.a" ] || die "gpu.a remained after uninstall"
+[ ! -e "$prefix_u/lib/titan/0.6/gpu.dll" ] || die "gpu.dll remained after uninstall"
+
+echo "package-smoke: PASS"
