@@ -11,7 +11,7 @@ Every physical OpenGL or WebGL2 context must have **exactly one** `gpu.ContextOw
 
 ## 1. Use `gpu` without `titan-cui`
 
-If your program never imports `gpu.cui`, it loads no CUI module and links no CUI provider. Make sure the host's GL context is current on the calling thread before every `gpu` call, then draw either into offscreen `Target`s (`Device:pass`) or directly into the host's currently bound framebuffer (`Device:screen_pass`). Note the [external host state contract](../explanation/ownership-and-state.md#external-host-state-contract): every `gpu` call other than `screen_pass` (including `Device:pass`, `create_target`, `read_pixels`, and clearing `create_texture`) leaves draw and read framebuffer `0` bound, so hosts presenting to a non-zero framebuffer must rebind it before `screen_pass` and before their own draws:
+If your program never imports `gpu.cui`, it loads no CUI module and links no CUI provider. Make sure the host's GL context is current on the calling thread before every `gpu` call, then draw either into offscreen `Target`s (`Device:pass`) or directly into the host's currently bound framebuffer (`Device:screen_pass`). Note the [external host state contract](../explanation/ownership-and-state.md#external-host-state-contract): framebuffer-touching `gpu` calls (`Device:pass`, `create_target`, `read_pixels`, and clearing `create_texture`) leave draw and read framebuffer `0` bound (while neutral calls like `create_buffer` may leave the host binding unchanged), so hosts must explicitly bind their intended framebuffer before `screen_pass` and before their own draws:
 
 ```titan module target=native name=standalone_gl
 local gpu = import "gpu"

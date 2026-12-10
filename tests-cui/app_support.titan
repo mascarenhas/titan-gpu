@@ -55,10 +55,12 @@ end
 function gl_app(title: string, width: integer?, height: integer?, continuous: boolean?, idle_ms: integer?,
                 renderer: app.RendererKind?): app.App
   local made: app.App? = nil
+  const cap = idle_ms or 40
   do
     made = app.create { title = title, width = width or 420, height = height or 260, hidden = true,
-                        continuous = continuous ~= false, renderer = renderer or app.RENDERER_OPENGL,
-                        async_idle_ms = idle_ms or 40 }
+                        continuous = continuous ~= false, no_vsync = continuous == false,
+                        renderer = renderer or app.RENDERER_OPENGL,
+                        async_poll_ms = cap, async_idle_ms = cap }
   catch
     no_gl("no window backend: " .. describe(error))
   end

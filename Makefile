@@ -91,12 +91,11 @@ cui-tests:
 cui-test:
 	$(BUILD_GPU) cui-test $(if $(DISPLAYS),--display $(DISPLAYS)) $(if $(TEST_ARGS),-- $(TEST_ARGS))
 
-examples:
+examples: build
 	$(BUILD_GPU) examples
 
-browser-examples:
+browser-examples: browser
 	$(BUILD_GPU_BROWSER) examples --target browser
-
 gravity-test: examples browser-examples
 	$(NODE) examples/gravity-assist/verify-gravity.mjs $(if $(CUI),--cui-provider "$(CUI)") $(if $(CHROME),--chrome "$(CHROME)")
 

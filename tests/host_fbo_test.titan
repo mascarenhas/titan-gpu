@@ -1,7 +1,8 @@
--- CR-F2: external host non-zero framebuffer contract.
--- Every gpu section other than `screen_pass` leaves framebuffer 0 bound; an external host with
--- a non-zero framebuffer rebinds its framebuffer before `screen_pass` (and before its own draws
--- or `Hud:render`), and `screen_pass` draws into that framebuffer and leaves it bound.
+-- CR-F2 / N1: external host non-zero framebuffer contract.
+-- Framebuffer-touching gpu sections (`pass`, `create_target`, clearing `create_texture`,
+-- `read_pixels`) leave framebuffer 0 bound, while neutral calls like `create_buffer` leave the
+-- host binding untouched. Hosts explicitly bind their destination framebuffer before `screen_pass`
+-- (and before host draws or `Hud:render`), and `screen_pass` draws into it and leaves it bound.
 local host = import "gl_host"
 local gpu = import "gpu"
 local s = import "gpu_support"
@@ -23,7 +24,12 @@ function test_nonzero_host_fbo_contract(_: test.Context)
   dev:screen_pass(s.SIZE, s.SIZE, function (_: gpu.Pass) end, gpu.rgba(0.0, 0.0, 1.0, 1.0))
   test.assert(host.check_baseline(0, 0, fbo) == "", "screen_pass keeps host FBO: " .. host.check_baseline(0, 0, fbo))
   test.assert(host.pixel(50, 50) == 0x0000FFFF, "host FBO cleared blue")
-  -- Documented contract: factories, offscreen passes, and read_pixels leave FBO 0 bound.
+  -- Neutral non-FBO factories (create_buffer) do not disturb the host's bound FBO (N1).
+  const vbuf = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  test.assert(host.check_baseline(0, 0, fbo) == "",
+              "create_buffer preserves host FBO: " .. host.check_baseline(0, 0, fbo))
+  vbuf:close()
+  -- Framebuffer-touching calls leave FBO 0 bound.
   const tex = dev:create_texture(4, 4)
   test.assert(strings.find(host.check_baseline(0, 0, 0), "FRAMEBUFFER", 1, true) == nil,
               "create_texture without pixels leaves FBO 0 bound")

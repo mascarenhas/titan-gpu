@@ -1090,7 +1090,7 @@ function Device:screen_pass(width: integer, height: integer, body: function(Pass
                             clear_depth: boolean?, clear_stencil: integer?)
 ```
 
-Runs a render pass into whatever framebuffer the external host already has bound, with viewport `(0, 0, width, height)`, writing all four RGBA channels (`opaque = false`) and leaving the host's framebuffer binding intact on exit (it does not restore the host's previous viewport). Because all other `gpu` calls leave draw and read framebuffer `0` bound, hosts presenting to a non-zero framebuffer must rebind it before calling `screen_pass` and before `Hud:render`; see [External host state contract](../explanation/ownership-and-state.md#external-host-state-contract). Intended for standalone hosts (and `cui.hud` coexistence) rather than `gpu.cui` viewports.
+Runs a render pass into whatever framebuffer the external host already has bound, with viewport `(0, 0, width, height)`, writing all four RGBA channels (`opaque = false`) and leaving the host's framebuffer binding intact on exit (it does not restore the host's previous viewport). Because framebuffer-touching `gpu` calls (`pass`, `read_pixels`, `create_target`, clearing `create_texture`) leave draw and read framebuffer `0` bound (while neutral calls like `create_buffer` may leave it unchanged), hosts must explicitly bind their intended framebuffer before calling `screen_pass` and before `Hud:render`; see [External host state contract](../explanation/ownership-and-state.md#external-host-state-contract). Intended for standalone hosts (and `cui.hud` coexistence) rather than `gpu.cui` viewports.
 
 ### `Pass:set_pipeline`
 

@@ -334,3 +334,43 @@ void main() { o = texture(a, v_uv) + texture(b, v_uv); }
   dev:close()
   test.assert(handles(dev) == 0, "closed poisoned device cleanly")
 end
+
+-- N3: requesting Device:close() inside a successful pass propagates a terminal delete error on
+-- pass exit (keeping the refused handle in doomed for a retryable Device:close()), while a body
+-- error stays primary when the body itself raises.
+function test_close_inside_pass_propagates_terminal_delete_error(_: test.Context)
+  local _, dev = s.fresh(true)
+  const live = host.live_objects()
+  const target = s.plain_target(dev, 4, 4)
+  const _ = dev:create_buffer(gpu.BUFFER_VERTEX, 16)
+  s.expect("gpu.gl_error", function ()
+    dev:pass(target, function (_: gpu.Pass)
+      dev:close()
+      host.throw_on("glDeleteBuffers", 1)
+    end)
+  end, "terminal delete failure at pass exit propagates after successful body")
+  test.assert(not dev:is_live(), "device is closed after pass exit")
+  test.assert(handles(dev) == 1 and host.live_objects() == live + 1,
+              "refused live buffer handle retained in doomed for retry")
+  dev:close()
+  test.assert(handles(dev) == 0 and host.live_objects() == live,
+              "retrying Device:close() after pass exit finishes deleting stranded handle")
+  -- When the pass body itself raises, the body's error stays primary; retry still cleans up.
+  local _, dev2 = s.fresh(true)
+  const target2 = s.plain_target(dev2, 4, 4)
+  const _ = dev2:create_buffer(gpu.BUFFER_VERTEX, 16)
+  local got_body_err = false
+  do
+    dev2:pass(target2, function (_: gpu.Pass)
+      dev2:close()
+      host.throw_on("glDeleteBuffers", 1)
+      raise "body primary"
+    end)
+  catch
+    got_body_err = error == "body primary"
+  end
+  test.assert(got_body_err, "body failure stays primary over terminal delete error")
+  dev2:close()
+  test.assert(handles(dev2) == 0 and host.live_objects() == live,
+              "retry after body-raise pass unwind frees stranded handle")
+end

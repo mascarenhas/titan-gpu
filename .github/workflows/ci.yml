@@ -460,8 +460,11 @@ jobs:
           win_prefix=$(cygpath -m "$TITAN_PREFIX")
           export PATH="$sdk/bin:/clang64/bin:$PATH"
           make LUA="$win_prefix/bin/lua.exe" TITANC="$win_prefix/bin/titanc.exe" build lint examples consumer cui-tests
-          # Stage test-only Mesa opengl32.dll next to gpu-cui-tests.exe so Windows loads Mesa's
-          # OpenGL 3.3+ software driver instead of System32's OpenGL 1.1 rasterizer (never shipped).
+          # Stage test-only MSYS2 PGP-verified Mesa opengl32.dll next to gpu-cui-tests.exe so
+          # Windows loads Mesa's OpenGL 3.3+ software driver instead of System32's OpenGL 1.1
+          # rasterizer (never distributed in the rock); record exact version & DLL SHA-256s.
+          pacman -Q mingw-w64-clang-x86_64-mesa
+          sha256sum /clang64/bin/opengl32.dll /clang64/bin/libgallium_wgl.dll
           test -f /clang64/bin/opengl32.dll
           mesa_dst="build/windows-${TITAN_BUILD_PROFILE}/cui-tests/opengl32.dll"
           cp /clang64/bin/opengl32.dll "$mesa_dst"

@@ -530,14 +530,15 @@ function test_drag_release_and_focus_request(_: test.Context)
 end
 
 -- Frames a non-continuous App runs in `seconds` while `body` builds them, while another Task
--- asks for a frame every 50 ms: about seconds / 0.05 when nothing else asks for frames, far
--- more under a redraw loop.
+-- asks for a frame every 100 ms: about seconds / 0.10 when nothing else asks for frames (on
+-- both embedded Linux waits and bounded Win32/Cocoa n1 waits with `idle_ms = 100`), far more
+-- under a redraw loop (`no_vsync = true` paces at 120 Hz).
 local function frames_in(window: app.App, seconds: float, body: function(cui.Context)): integer
   const ui = window:ui()
   local done = false
   const ticker = async.run(function (): integer
     while not done do
-      timer.sleep(50)
+      timer.sleep(100)
       if not done then window:request_redraw() end
     end
     return 0
@@ -556,7 +557,7 @@ local function frames_in(window: app.App, seconds: float, body: function(cui.Con
 end
 
 function test_paused_and_collapsed(context: test.Context)
-  const window = s.gl_app("gpu.cui paused", 420, 260, false, 40)
+  const window = s.gl_app("gpu.cui paused", 420, 260, false, 100)
   defer window:close()
   const ui = window:ui()
   const host = gcui.attach(ui)
@@ -661,7 +662,7 @@ function test_app_close_and_reopen(_: test.Context)
 end
 
 function test_software_renderer_has_no_device(_: test.Context)
-  const window = s.gl_app("gpu.cui software", 320, 200, false, 40, app.RENDERER_SOFTWARE)
+  const window = s.gl_app("gpu.cui software", 320, 200, false, 100, app.RENDERER_SOFTWARE)
   defer window:close()
   const ui = window:ui()
   test.assert(window:is_software(), "the software renderer")

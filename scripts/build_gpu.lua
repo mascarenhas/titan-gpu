@@ -228,10 +228,16 @@ local function parse_args(argv)
    return o
 end
 
-local function titanc(o, args)
+local function titanc(o, args, extra_env)
    local argv = { o.titanc, "--incremental", "-j", tostring(o.jobs) }
    if o.target == "browser" then append(argv, { "-T", "browser" }) end
-   run(append(argv, args), o.env)
+   local env = extra_env or o.env
+   run(append(argv, args), env)
+end
+
+local function with_gpu_provider(o)
+   local path = o.out .. (o.cui and (";" .. o.cui) or "") .. ";;"
+   return { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_6=" .. path }
 end
 
 local function c_sources(list)
@@ -249,7 +255,8 @@ local function cmd_build(o)
       append(args, NATIVE_ROOTS)
    end
    titanc(o, args)
-   io.write("provider: ", o.out, o.target == "browser" and "/gpu.a (browser)\n" or "/gpu.so, gpu.a\n")
+   io.write("provider: ", o.out,
+      o.target == "browser" and "/gpu.a (browser)\n" or (WINDOWS and "/gpu.dll\n" or "/gpu.so, gpu.a\n"))
 end
 
 local LINT = { "--lint", "--lint-enable=all", "--lint-deny=warnings", "--lint-deny=hints" }
@@ -634,14 +641,15 @@ local function mkdir_p_early(dir)
 end
 
 local function cmd_examples(o)
+   local penv = with_gpu_provider(o)
    if o.target == "browser" then
       local gdir = o.out .. "/examples/gravity-assist"
       local www = gdir .. "/www"
       mkdir_p_early(www .. "/cui")
       mkdir_p_early(www .. "/gpu")
       titanc(o, { "-q", "-T", "browser", "-o", gdir .. "/obj", "--tree",
-                  ROOT .. "/src;" .. ROOT .. "/examples/gravity-assist", "-I", ROOT .. "/src",
-                  "--exe", www .. "/gravity-assist.mjs", "main" })
+                  ROOT .. "/examples/gravity-assist",
+                  "--exe", www .. "/gravity-assist.mjs", "main" }, penv)
       local cui_dir = find_cui_browser_bindings(o)
       for _, name in ipairs({ "cui.bindings.mjs", "cui-page.bindings.mjs", "cui-webgl.bindings.mjs" }) do
          write_file(www .. "/cui/" .. name, read_file(cui_dir .. "/" .. name) or fail("missing " .. cui_dir .. "/" .. name))
@@ -669,12 +677,8 @@ local function cmd_examples(o)
    titanc(o, only)
    local grav_dir = o.out .. "/examples/gravity-assist"
    mkdir_p_early(grav_dir)
-   local grav = { "-q", "-o", grav_dir .. "/obj", "--tree",
-                  ROOT .. "/src;" .. ROOT .. "/examples/gravity-assist", "-I", ROOT .. "/src",
-                  "--exe", grav_dir .. "/gravity-assist" .. exe_suffix }
-   append(grav, c_sources(NATIVE_C))
-   append(grav, { "main" })
-   titanc(o, grav)
+   titanc(o, { "-q", "-o", grav_dir .. "/obj", "--tree", ROOT .. "/examples/gravity-assist",
+               "--exe", grav_dir .. "/gravity-assist" .. exe_suffix, "main" }, penv)
    io.write("examples: ", o.out, "/examples/viewport-demo, ", o.out, "/examples/gpu-only, ",
             grav_dir, "/gravity-assist\n")
 end

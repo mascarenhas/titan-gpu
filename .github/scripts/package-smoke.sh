@@ -55,6 +55,8 @@ if ((windows)); then
   lua_bin="$prefix_u/bin/lua.exe"
   uninstall="$prefix_u/bin/titan-uninstall.bat"
   lr_tree="$prefix_m"
+  [ -f "$prefix_u/etc/luarocks/config-5.5.lua" ] || die "missing $prefix_m/etc/luarocks/config-5.5.lua"
+  lr_cfg="$prefix_m/etc/luarocks/config-5.5.lua"
   exe_ext=".exe"
 else
   titanc="$prefix_u/bin/titanc"
@@ -62,6 +64,7 @@ else
   lua_bin="$prefix_u/bin/lua"
   uninstall="$prefix_u/bin/titan-uninstall"
   lr_tree="$prefix_u"
+  lr_cfg=""
   exe_ext=""
 fi
 
@@ -83,7 +86,13 @@ else
   work=$(cd "$work" && pwd -P)
 fi
 
-lr() { "$luarocks" --lua-version=5.5 --tree="$lr_tree" "$@"; }
+lr() {
+  if ((windows)); then
+    LUAROCKS_CONFIG="$lr_cfg" "$luarocks" --lua-version=5.5 --tree="$lr_tree" "$@"
+  else
+    "$luarocks" --lua-version=5.5 --tree="$lr_tree" "$@"
+  fi
+}
 
 remove_rock() {
   if ((windows)); then
@@ -146,7 +155,7 @@ LUA
 pack_dir="$work/pack"
 mkdir -p "$pack_dir"
 rewrite_rockspec "$src/$rockspec" "$pack_dir/$rockspec"
-(cd "$pack_dir" && "$luarocks" --lua-version=5.5 pack "$rockspec")
+(cd "$pack_dir" && lr pack "$rockspec")
 native_rock="$pack_dir/titan-gpu-0.1.0-1.src.rock"
 [ -f "$native_rock" ] || die "missing packed $native_rock"
 
@@ -211,7 +220,7 @@ TITAN
 
 if ((smoke_browser)); then
   rewrite_rockspec "$src/$browser_rockspec" "$pack_dir/$browser_rockspec"
-  (cd "$pack_dir" && "$luarocks" --lua-version=5.5 pack "$browser_rockspec")
+  (cd "$pack_dir" && lr pack "$browser_rockspec")
   browser_rock="$pack_dir/titan-gpu-browser-0.1.0-1.src.rock"
   [ -f "$browser_rock" ] || die "missing packed $browser_rock"
 

@@ -46,10 +46,13 @@ local function Device:end_pass(pass: Pass, body_ok: boolean)
     restored = false
   end
   self:drain_quietly(true)
-  if self.closed then self:drop_all(true) end
+  local close_err: value = nil
+  if self.closed then close_err = self:drop_all(true) end
   if not restored then
     self.poisoned = true
     if body_ok then fail("gpu.poisoned", "pass: the shared GL state could not be restored") end
+  elseif body_ok and close_err ~= nil then
+    raise close_err
   end
 end
 
