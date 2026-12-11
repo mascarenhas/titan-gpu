@@ -2,8 +2,8 @@
 """Reproducible CC0 atlas packer for the isometric dungeon example.
 
 Reads the Kenney "Isometric Dungeon" and "Isometric Library" packs (CC0 1.0), keeps the sprites
-`src/dungeon/level.titan` uses (plus wall corners, joint columns and the explorer's 8 x 11
-frames), and writes ONE Titan source module, `src/dungeon/atlas_data.titan`,
+`src/level.titan` uses (plus wall corners, joint columns and the explorer's 8 x 11
+frames), and writes ONE Titan source module, `src/atlas_data.titan`,
 that holds the whole atlas: the exact same source then runs natively and in the browser, with no
 file system and no image decoder at run time.
 
@@ -18,10 +18,10 @@ Pipeline (deterministic for a given Pillow version and source pack):
    on the GPU (a hand-made mip chain) keep 2-pixel gutters.
 3. The atlas is quantized to one 256-entry premultiplied RGBA palette (libimagequant, no
    dithering; index 0 is transparent), the index bytes are compressed with raw DEFLATE (zlib,
-   level 9; `dungeon.inflate` is the matching pure-Titan decoder) and stored as base64 chunks of
+   level 9; `inflate` is the matching pure-Titan decoder) and stored as base64 chunks of
    at most 16000 characters each.
 
-Usage:  tools/pack_atlas.py [--dungeon DIR] [--library DIR] [--out src/dungeon/atlas_data.titan]
+Usage:  tools/pack_atlas.py [--dungeon DIR] [--library DIR] [--out src/atlas_data.titan]
                             [--preview build/atlas-preview.png]
 """
 import argparse
@@ -61,7 +61,7 @@ def level_text(path):
 
 
 def level_sprites(path):
-    """The tile sprites `src/dungeon/level.titan` uses, in first-use order: region floors, back
+    """The tile sprites `src/level.titan` uses, in first-use order: region floors, back
     walls (E, S) and front walls (N, W), openings, props and pillars, then FIXED."""
     names = []
 
@@ -156,7 +156,7 @@ def pack(sprites):
 
 
 def deflate(data):
-    """Raw DEFLATE (RFC 1951, no zlib header), level 9; `dungeon.inflate` decodes it."""
+    """Raw DEFLATE (RFC 1951, no zlib header), level 9; `inflate` decodes it."""
     c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
     return c.compress(data) + c.flush()
 
@@ -180,7 +180,7 @@ def emit(path, width, height, palette, chunks, sprites, digest):
     w("--- 256 premultiplied RGBA palette entries (1024 bytes), base64.")
     w("const PALETTE: string = \"%s\"" % base64.b64encode(palette).decode("ascii"))
     w("")
-    w("--- The atlas's palette indices, row 0 first, raw DEFLATE (see `dungeon.inflate`), base64 in chunks.")
+    w("--- The atlas's palette indices, row 0 first, raw DEFLATE (see `inflate`), base64 in chunks.")
     w("const DATA: const {string} = {")
     for c in chunks:
         w("  \"%s\"," % c)
@@ -207,8 +207,8 @@ def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--dungeon", default=DEFAULT_DUNGEON)
     ap.add_argument("--library", default=DEFAULT_LIBRARY)
-    ap.add_argument("--level", default=os.path.join(here, "src", "dungeon", "level.titan"))
-    ap.add_argument("--out", default=os.path.join(here, "src", "dungeon", "atlas_data.titan"))
+    ap.add_argument("--level", default=os.path.join(here, "src", "level.titan"))
+    ap.add_argument("--out", default=os.path.join(here, "src", "atlas_data.titan"))
     ap.add_argument("--manifest", default=os.path.join(here, "assets", "atlas-manifest.json"))
     ap.add_argument("--preview", default=os.path.join(here, "build", "atlas-preview.png"))
     args = ap.parse_args()

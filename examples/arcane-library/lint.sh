@@ -5,7 +5,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 gpu=${GPU_ROOT:-$(cd "$here/../.." && pwd)}
 cui=${CUI_ROOT:-$(cd "$gpu/.." && pwd)/titan-cui}
-modules="main dungeon.renderer dungeon.map dungeon.sight dungeon.explorer dungeon.atlas dungeon.inflate dungeon.level dungeon.atlas_data"
+modules="main renderer map sight explorer atlas inflate level atlas_data"
 lint="--lint --lint-enable=all --lint-deny=warnings --lint-deny=hints"
 npath="$gpu/build/linux-production"
 [ -d "$cui/build/linux-production" ] && npath="$npath;$cui/build/linux-production"

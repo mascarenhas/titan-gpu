@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Development preview: draws `src/dungeon/level.titan` from the packed atlas with the same wall,
-corner and depth rules as `dungeon.map`, unlit, so layout and sprite alignment can be checked in
+"""Development preview: draws `src/level.titan` from the packed atlas with the same wall,
+corner and depth rules as `map`, unlit, so layout and sprite alignment can be checked in
 seconds without a Titan build. Not used by the example at run time.
 
 Usage: tools/preview_level.py [--out build/level-preview.png] [--explorer X,Y,DIR]
@@ -125,7 +125,7 @@ def build(lv):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--level", default=os.path.join(HERE, "src", "dungeon", "level.titan"))
+    ap.add_argument("--level", default=os.path.join(HERE, "src", "level.titan"))
     ap.add_argument("--out", default=os.path.join(HERE, "build", "level-preview.png"))
     ap.add_argument("--explorer", default=None)
     args = ap.parse_args()
