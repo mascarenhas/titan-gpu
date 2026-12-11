@@ -88,7 +88,8 @@ def build(lv):
             def plain(s):
                 return s in sides and s not in opened and sides[s] in STONE
             pieces = []
-            if plain("S") and plain("E"):
+            closed_se = "S" in sides and "S" not in opened and "E" in sides and "E" not in opened
+            if closed_se:
                 pieces.append(("stoneWallCorner_S", -0.5))
                 done = {"S", "E"}
             else:
@@ -106,7 +107,7 @@ def build(lv):
                 pieces.append(("stoneWallColumn_E", 0.0))
             if "S" in sides and "W" in sides:
                 pieces.append(("stoneWallColumn_W", 0.0))
-            if "S" in sides and "E" in sides and not (plain("S") and plain("E")):
+            if "S" in sides and "E" in sides and not closed_se:
                 pieces.append(("stoneWallColumn_S", -1.0))
             for spr, dk in pieces:
                 uprights.append((x + y + dk, spr, x, y))
