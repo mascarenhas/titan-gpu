@@ -1,0 +1,23 @@
+---
+import { getEntry, render } from "astro:content";
+import BaseLayout from "@titan-lang/cassini/layouts/BaseLayout.astro";
+import "../styles/brand.css";
+import { LAYOUT_PROPS, SITE } from "../site.config.mjs";
+
+// ../CHANGELOG.md, staged by scripts/fetch-sources.mjs.
+const entry = await getEntry("changelog", "changelog");
+if (!entry) throw new Error("Missing staged CHANGELOG.md");
+const { Content } = await render(entry);
+---
+
+<BaseLayout
+  {...LAYOUT_PROPS}
+  title={`Changelog — ${SITE.brandName}`}
+  description={`Release history for ${SITE.brandName}, portable 2D/3D GPU rendering for Titan.`}
+>
+  <main class="single-page" data-pagefind-body data-pagefind-meta="section:Changelog">
+    <article class="prose">
+      <Content />
+    </article>
+  </main>
+</BaseLayout>

@@ -1,0 +1,46 @@
+/* ==========================================================================
+   gpu.titan-lang.dev — Enceladus glacial-cyan sister palette for @titan-lang/cassini
+   Overrides ONLY Cassini's 7-token brand accent contract; every surface,
+   ink, rule, and syntax token stays Cassini's. Contrast ratios are checked
+   by `npm run verify:contrast` (scripts/check-contrast.mjs).
+
+   Unlayered on purpose: Cassini declares its tokens inside `@layer base`, so
+   these declarations win regardless of stylesheet order, and the light
+   selector (higher specificity) still beats the dark `:root` block.
+   ========================================================================== */
+
+/* Cassini Dark — Enceladus plume cyan over Saturn's umbra */
+:root {
+  --brand-accent: #7ce0dc;          /* Enceladus cyan (primary interactive) */
+  --brand-accent-bright: #d4f7f5;   /* Glacial mist (hover / display) */
+  --brand-accent-muted: #5bb8b4;    /* Cryo teal (kickers / active rails) */
+  --brand-accent-secondary: #f2c38f;/* Solar amber (types / tags) */
+  --brand-accent-ink: #041012;      /* Foreground atop solid --brand-accent */
+  --brand-glow: rgba(124, 224, 220, 0.085);
+  --brand-ring-gradient: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(124, 224, 220, 0.26) 20%,
+    rgba(212, 247, 245, 0.56) 50%,
+    rgba(124, 224, 220, 0.26) 80%,
+    transparent 100%
+  );
+}
+
+/* Archival Paper — deep marine teal ink on vellum */
+:root[data-theme="light"] {
+  --brand-accent: #0c4d52;
+  --brand-accent-bright: #072629;
+  --brand-accent-muted: #11595e;
+  --brand-accent-secondary: #6e310c;
+  --brand-accent-ink: #f7fcfc;
+  --brand-glow: rgba(12, 77, 82, 0.07);
+  --brand-ring-gradient: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(17, 89, 94, 0.24) 20%,
+    rgba(12, 77, 82, 0.6) 50%,
+    rgba(17, 89, 94, 0.24) 80%,
+    transparent 100%
+  );
+}

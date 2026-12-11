@@ -1,0 +1,37 @@
+{
+  "gpu": {
+    "repo": "mascarenhas/titan-gpu",
+    "version": "0.1.0",
+    "titanSeries": "0.6",
+    "titanMinimum": "0.6.5",
+    "paths": [
+      "doc",
+      "skills/titan-gpu/SKILL.md",
+      "CHANGELOG.md"
+    ]
+  },
+  "cassini": {
+    "repo": "mascarenhas/titan-lang-dev",
+    "ref": "main",
+    "sha": "63a6d3446e06e3a91126b56ec76d4bd98abbb3ef",
+    "paths": [
+      "packages/cassini"
+    ]
+  },
+  "vscodeTitan": {
+    "repo": "mascarenhas/vscode-titan",
+    "ref": "v0.1.2",
+    "sha": "b3073300a1cf524ea06a360375994656d8d90f52",
+    "paths": [
+      "syntaxes/titan.tmLanguage.json"
+    ]
+  },
+  "titan": {
+    "repo": "mascarenhas/titan",
+    "ref": "v0.6.5",
+    "sha": "537af67ec8385610c014d2b4ae4ca65a1bdc2b5f",
+    "paths": [
+      "doc/images/titan-logo.svg"
+    ]
+  }
+}

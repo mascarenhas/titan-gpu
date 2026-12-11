@@ -1,0 +1,74 @@
+[
+  {
+    "id": "native",
+    "label": "Native",
+    "steps": [
+      {
+        "num": "01",
+        "label": "Install the rock",
+        "commands": "luarocks install titan-gpu"
+      },
+      {
+        "num": "02",
+        "label": "Build an application",
+        "commands": "titanc -o build --exe build/app app\ntitanc --static -o build --exe build/app app"
+      },
+      {
+        "num": "03",
+        "label": "Uninstall cleanly",
+        "commands": "titan-uninstall titan-gpu"
+      }
+    ],
+    "note": "Requires Lua 5.5, Titan 0.6.5–0.6.x, and titan-cui 0.3.x. Native binaries resolve OpenGL 3.3 core or ES 3 entry points at run time through the context owner's loader with zero -lGL or -lEGL linker flags. Programs that do not import gpu.cui load no CUI module.",
+    "docsLabel": "Your first viewport",
+    "docsHref": "/docs/tutorials/first-viewport/"
+  },
+  {
+    "id": "browser",
+    "label": "Browser",
+    "steps": [
+      {
+        "num": "01",
+        "label": "Install the browser provider",
+        "commands": "luarocks install titan-gpu-browser"
+      },
+      {
+        "num": "02",
+        "label": "Build the same program for WebGL2",
+        "commands": "titanc -T browser --tree examples/gravity-assist -o out --exe out/gravity-assist.mjs main"
+      },
+      {
+        "num": "03",
+        "label": "Copy the generated grant manifests",
+        "commands": "cp -r \"$(titanc --print-root)/lib/titan-browser/0.6/cui\" out/\ncp -r \"$(titanc --print-root)/lib/titan-browser/0.6/gpu\" out/"
+      }
+    ],
+    "note": "Needs titan-browser >= 0.6.5, titan-cui-browser >= 0.3.0, wasi-sdk 34, and Binaryen 133. Ships zero custom WebAssembly imports and zero handwritten JavaScript.",
+    "docsLabel": "Browser builds and WebGL2 grants",
+    "docsHref": "/docs/how-to/browser-and-grants/"
+  },
+  {
+    "id": "checkout",
+    "label": "From Checkout",
+    "steps": [
+      {
+        "num": "01",
+        "label": "Build and run native conformance",
+        "commands": "make build\nmake test"
+      },
+      {
+        "num": "02",
+        "label": "Build examples and verify docs",
+        "commands": "make examples\nmake doc-check"
+      },
+      {
+        "num": "03",
+        "label": "Install the local rock",
+        "commands": "luarocks make titan-gpu-0.1.0-1.rockspec"
+      }
+    ],
+    "note": "make test runs OpenGL 3.3 core and ES 3 conformance on surfaceless EGL; make cui-test exercises gpu.cui Viewports on X11, Wayland, Cocoa, or Win32.",
+    "docsLabel": "Standalone hosts and testing",
+    "docsHref": "/docs/how-to/standalone-host/"
+  }
+]

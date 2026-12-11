@@ -15,3 +15,7 @@ dist/
 *.wasm
 *.wasm.trace
 *.wasm.map
+site/node_modules/
+site/.astro/
+site/.generated/
+site/dist/

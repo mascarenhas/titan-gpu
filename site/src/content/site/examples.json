@@ -1,0 +1,22 @@
+[
+  {
+    "id": "gravity-assist",
+    "title": "gravity-assist",
+    "summary": "Calibrated 3D Saturn–Titan orbital transfer simulator rendered with gpu.mesh, std140 uniforms, and a live titan-cui HUD.",
+    "alt": "The gravity-assist window showing Saturn with translucent rings, Titan, glowing orbital transfer trajectories, and a CUI flight HUD",
+    "playgroundSlug": "gravity-assist-gpu"
+  },
+  {
+    "id": "arcane-library",
+    "title": "arcane-library",
+    "summary": "Zoomable 24×24 isometric dungeon and arcane library with 2D visibility-polygon shadows, flickering torchlight, wall cutaway, and click-to-walk character.",
+    "alt": "The arcane-library window showing a warm torch-lit isometric dungeon library with bookcases, dynamic visibility shadows, wall cutaway, and a CUI overlay"
+    ,"playgroundSlug": "arcane-library"
+  },
+  {
+    "id": "viewport-demo",
+    "title": "viewport-demo",
+    "summary": "Isometric corner room demonstrating gpu.batch sprite batching, visibility-polygon lightmaps, per-tile wall fade, and interactive gpu.cui.Viewport leases.",
+    "alt": "The viewport-demo window showing a docked isometric room with warm lit floor, sharp wall shadow, faded foreground wall, and CUI viewport controls"
+  }
+]

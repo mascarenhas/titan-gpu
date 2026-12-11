@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "titan-gpu",
+  // Fixed; changed only by a commit.
+  "compatibility_date": "2026-12-01",
+
+  // Intentionally omit `routes`:
+  // - Preserves the dashboard-managed Custom Domain (gpu.titan-lang.dev).
+  // - Avoids requiring `Zone > Workers Routes > Write` on CF_API_TOKEN.
+  //
+  // Keep `titan-gpu.<subdomain>.workers.dev` disabled while enabling PR Version URLs
+  // (`pr-<N>-titan-gpu.<subdomain>.workers.dev`).
+  "workers_dev": false,
+  "preview_urls": true,
+
+  // Assets-only Worker: static assets (including 404.html) are served directly.
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}
