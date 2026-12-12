@@ -175,7 +175,12 @@ async function main() {
         for (const r of full.rejections) problems.push(`unhandled rejection: ${r}`);
         if (full.failure) problems.push(`failure: ${full.failure}`);
         if (full.status !== "done") problems.push(`page status ${full.status}`);
-        else if (full.kind !== "returned" || full.code !== 0) problems.push(`suite ended ${full.kind} with status ${full.code}`);
+        else if (run.expect_fail_output) {
+          const combined = full.out.join("") + full.err.join("");
+          if (full.code === 0) problems.push("expected nonzero exit for uncaught gpu.Error");
+          if (!combined.includes(run.expect_fail_output)) problems.push(`expected ${JSON.stringify(run.expect_fail_output)} in output`);
+          if (combined.includes("error object is a userdata value")) problems.push("uncaught gpu.Error fell back to raw userdata message");
+        } else if (full.kind !== "returned" || full.code !== 0) problems.push(`suite ended ${full.kind} with status ${full.code}`);
       } else {
         problems.push("the page never reported its state");
       }
@@ -183,6 +188,8 @@ async function main() {
       if (problems.length) {
         failed = true;
         console.log(`[${run.name}] FAILED:\n  ${problems.join("\n  ")}`);
+      } else if (run.expect_fail_output) {
+        console.log(`[${run.name}] passed: exit ${full.code} (expected failure matched), no console or page error, no unhandled rejection`);
       } else {
         console.log(`[${run.name}] passed: exit 0, no console or page error, no unhandled rejection`);
       }

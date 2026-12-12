@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-gpu-browser"
-version = "0.1.0-1"
+version = "0.1.1-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan-gpu.git",
-   tag = "v0.1.0",
+   tag = "v0.1.1",
 }
 description = {
    summary = "Browser (WebAssembly) provider of the titan-gpu modules",
@@ -22,8 +22,8 @@ the toolchain every titan-browser build needs (wasi-sdk 34).
 }
 dependencies = {
    "lua ~> 5.5",
-   "titan-gpu == 0.1.0",
-   "titan-browser >= 0.6.5, < 0.7",
+   "titan-gpu == 0.1.1",
+   "titan-browser >= 0.6.6, < 0.7",
    "titan-cui-browser >= 0.3.0, < 0.4",
 }
 

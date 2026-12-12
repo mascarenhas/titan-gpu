@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.1 (2026-12-12)
+
+Premultiplied additive blend preset, readable uncaught `gpu.Error` formatting,
+documentation site, and Arcane Library polish. Requires `titan >= 0.6.6, < 0.7`
+and `titan-browser >= 0.6.6, < 0.7` (keeping `titan-cui >= 0.3.0, < 0.4`).
+
+- Add `gpu.BLEND_PREMULTIPLIED_ADDITIVE` (`FACTOR_ONE, FACTOR_ONE` RGB;
+  `FACTOR_ZERO, FACTOR_ONE` A; `EQUATION_ADD`) for premultiplied lightmaps,
+  halos, and linear-light glow shaders, and document the straight-alpha
+  (`FACTOR_SRC_ALPHA, FACTOR_ONE`) caveat on `gpu.BLEND_ADDITIVE` (`#1`).
+- Register `string.convertible` (`__tostring`) on `gpu.Error` at module
+  initialization so uncaught `gpu.Error` values format as `"operation: message"`
+  on native and browser targets instead of `(error object is a userdata value)`
+  (`titan#477`).
+- Add the `gpu.titan-lang.dev` documentation site (`site/`) and Cloudflare
+  Workers deployment workflow.
+- Polish `examples/arcane-library`: isometric tile-axis movement with
+  WASD/arrow keys, `stoneWallCorner_S` library corner miter, raised `6.0×` max
+  zoom, flattened `src/` module layout, and mobile collapsible HUD overlays
+  with a bottom arrow pad.
+
 ## 0.1.0 (2026-12-10)
 
 Initial release of `titan-gpu` and its browser companion rock `titan-gpu-browser`:

@@ -4,7 +4,7 @@ In this tutorial, we will create a single Titan program that opens a `titan-cui`
 
 ## Prerequisites
 
-Install Titan `0.6.5` (or another `0.6.x >= 0.6.5`), `titan-cui >= 0.3.0`, and `titan-gpu >= 0.1.0`:
+Install Titan `0.6.6` (or another `0.6.x >= 0.6.6`), `titan-cui >= 0.3.0`, and `titan-gpu >= 0.1.1`:
 
 ```sh
 luarocks install titan-gpu

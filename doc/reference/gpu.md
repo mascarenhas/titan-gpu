@@ -135,7 +135,7 @@ record Error
 end
 ```
 
-Error record raised by `gpu` operations. Owner errors (such as `cui.Error` with `gl.busy` or `callback.reentry`) propagate unchanged.
+Error record raised by `gpu` operations. Owner errors (such as `cui.Error` with `gl.busy` or `callback.reentry`) propagate unchanged. Module initialization registers a `__tostring` metamethod via `string.convertible` returning `self:text()` (`"operation: message"`), so `string.tostring`, `string.format("%s", ...)`, and uncaught `gpu.Error` values format cleanly on native and browser targets instead of printing `(error object is a userdata value)`.
 
 ### `Error:text`
 
@@ -865,6 +865,7 @@ const BLEND_OPAQUE: Blend
 const BLEND_ALPHA: Blend
 const BLEND_PREMULTIPLIED: Blend
 const BLEND_ADDITIVE: Blend
+const BLEND_PREMULTIPLIED_ADDITIVE: Blend
 const BLEND_MULTIPLY: Blend
 ```
 
@@ -873,8 +874,11 @@ const BLEND_MULTIPLY: Blend
 | `BLEND_OPAQUE` | Blending disabled (source replaces destination) | Opaque 3D meshes, full-screen passes |
 | `BLEND_ALPHA` | Straight-alpha over (`SRC_ALPHA, 1 - SRC_ALPHA` RGB; `ONE, 1 - SRC_ALPHA` A) | Straight-RGBA sprites, faded walls |
 | `BLEND_PREMULTIPLIED` | Premultiplied-alpha over (`ONE, 1 - SRC_ALPHA` RGB and A) | Premultiplied sprite atlases |
-| `BLEND_ADDITIVE` | Additive glow (`SRC_ALPHA, ONE` RGB; `ZERO, ONE` A) | Lanterns, sparks, bloom |
+| `BLEND_ADDITIVE` | Straight-alpha additive (`SRC_ALPHA, ONE` RGB; `ZERO, ONE` A) | Straight-RGBA lanterns, sparks, bloom |
+| `BLEND_PREMULTIPLIED_ADDITIVE` | Premultiplied additive (`ONE, ONE` RGB; `ZERO, ONE` A) | Premultiplied lightmaps, halos, linear-light glow shaders |
 | `BLEND_MULTIPLY` | Multiplicative tint (`DST_COLOR, ZERO` RGB; `ZERO, ONE` A) | Lightmaps over lit floors |
+
+`BLEND_ADDITIVE` uses `FACTOR_SRC_ALPHA, FACTOR_ONE` on RGB, multiplying source RGB by source alpha before adding. For premultiplied light or glow shaders whose RGB is already scaled by alpha—or that emit linear light as `vec4(light_rgb, 0.0)`—use `BLEND_PREMULTIPLIED_ADDITIVE` so emitted light is neither double-attenuated nor zeroed by source alpha.
 
 ## Depth, stencil, rasterizer, and pipelines
 

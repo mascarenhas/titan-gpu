@@ -188,6 +188,8 @@ function test_blend_presets(_: test.Context)
                 g = sg + dg * (1.0 - sa), b = sb + db * (1.0 - sa), a = sa + da * (1.0 - sa) },
     BlendCase { name = "additive", mode = gpu.BLEND_ADDITIVE, r = sr * sa + dr, g = sg * sa + dg, b = sb * sa + db,
                 a = da },
+    BlendCase { name = "premultiplied_additive", mode = gpu.BLEND_PREMULTIPLIED_ADDITIVE,
+                r = sr + dr, g = sg + dg, b = sb + db, a = da },
     BlendCase { name = "multiply", mode = gpu.BLEND_MULTIPLY, r = sr * dr, g = sg * dg, b = sb * db, a = da },
     BlendCase { name = "max", mode = gpu.blend(gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ONE, gpu.FACTOR_ONE,
                                                gpu.EQUATION_MAX), r = sr, g = dg, b = db, a = sa },
@@ -204,6 +206,29 @@ function test_blend_presets(_: test.Context)
     s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(c.r), scaled(c.g), scaled(c.b), scaled(c.a), c.name, 3)
     pipeline:close()
   end
+  -- titan-gpu#1: BLEND_PREMULTIPLIED_ADDITIVE adds premultiplied RGB (0.25, 0.5, 0.0) directly
+  -- even with alpha = 0.0 or 0.5 while preserving dst_alpha, contrasting with BLEND_ADDITIVE
+  -- (SRC_ALPHA, ONE) which scales source RGB by src_alpha.
+  const dst_col = gpu.rgba(0.2, 0.3, 0.4, 0.75)
+  const src_a0 = s.paint(dev, 0.25, 0.5, 0.0, 0.0)
+  const src_a5 = s.paint(dev, 0.25, 0.5, 0.0, 0.5)
+  const premul_add = s.paint_pipeline(dev, gpu.BLEND_PREMULTIPLIED_ADDITIVE)
+  defer premul_add:close()
+  const straight_add = s.paint_pipeline(dev, gpu.BLEND_ADDITIVE)
+  defer straight_add:close()
+
+  s.fill(dev, target, premul_add, src_a0, dst_col)
+  s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(0.45), scaled(0.8), scaled(0.4), scaled(0.75),
+                 "premultiplied additive with alpha=0 adds RGB directly and preserves dst_alpha", 3)
+  s.fill(dev, target, premul_add, src_a5, dst_col)
+  s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(0.45), scaled(0.8), scaled(0.4), scaled(0.75),
+                 "premultiplied additive with alpha=0.5 does not scale RGB by src_alpha", 3)
+  s.fill(dev, target, straight_add, src_a0, dst_col)
+  s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(0.2), scaled(0.3), scaled(0.4), scaled(0.75),
+                 "straight BLEND_ADDITIVE with alpha=0 multiplies RGB by 0", 3)
+  s.fill(dev, target, straight_add, src_a5, dst_col)
+  s.expect_pixel(dev:read_pixels(target), 2, 0, 0, scaled(0.325), scaled(0.55), scaled(0.4), scaled(0.75),
+                 "straight BLEND_ADDITIVE with alpha=0.5 scales RGB by 0.5", 3)
 end
 
 -- GDR-04 / B4: an opaque target's alpha is 1 whatever clears and shaders write.
@@ -508,4 +533,25 @@ function test_screen_pass(_: test.Context)
   test.assert(host.pixel(5, 5) == 0x00FF00FF, "drawn into the host's framebuffer")
   test.assert(host.pixel(50, 50) == 0x0000FFFF, "cleared")
   host.bind_framebuffer(false)
+end
+
+-- titan#477: gpu.Error registers __tostring via string.convertible so tostring,
+-- string.format("%s"), and uncaught error reports format as "operation: message".
+function test_error_tostring_and_format(_: test.Context)
+  const err = gpu.Error { operation = "gpu.range", message = "offset past buffer end" }
+  test.assert(strings.tostring(err) == "gpu.range: offset past buffer end",
+    "tostring(gpu.Error): " .. strings.tostring(err))
+  test.assert(strings.format("%s", err) == "gpu.range: offset past buffer end",
+    "format(%s, gpu.Error): " .. strings.format("%s", err))
+  local _, dev = s.fresh()
+  local caught: value = nil
+  do
+    dev:create_buffer(gpu.BUFFER_VERTEX, 0)
+  catch
+    caught = error
+  end
+  test.assert(caught is gpu.Error, "raised error is gpu.Error")
+  const got = strings.tostring(caught)
+  test.assert(got == (caught as gpu.Error):text() and strings.find(got, "gpu.range: ", 1, true) == 1,
+    "tostring(raised gpu.Error): " .. got)
 end

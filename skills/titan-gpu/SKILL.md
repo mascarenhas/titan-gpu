@@ -1,11 +1,11 @@
 ---
 name: titan-gpu
-description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.6.5+ with titan-gpu 0.1 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
+description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.6.6+ with titan-gpu 0.1 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
 ---
 
 # Using `titan-gpu`
 
-Load `titan-programmer` first for Titan syntax (and `titan-cui` when combining with CUI widgets). Operational guide for `titan-gpu 0.1` on Titan `0.6.5+`: native OpenGL 3.3 core / OpenGL ES 3.0 plus the browser companion rock `titan-gpu-browser` (WebGL2).
+Load `titan-programmer` first for Titan syntax (and `titan-cui` when combining with CUI widgets). Operational guide for `titan-gpu 0.1` on Titan `0.6.6+`: native OpenGL 3.3 core / OpenGL ES 3.0 plus the browser companion rock `titan-gpu-browser` (WebGL2).
 
 ## Navigate the manual
 
@@ -41,6 +41,7 @@ When installed via LuaRocks, `doc/` and `skills/` live in the rock directory (`l
 - **Target row 0 is the bottom:** Uploaded texture row 0 is `v = 0` (top-down), whereas a `Target`'s color texture stores row 0 at the bottom. `Viewport:show` and `Viewport:paint` flip V once automatically; when sampling your own offscreen `Target.color` (such as a lightmap) in a y-down orthographic pass, flip V (`v0 = 1.0, v1 = 0.0`). `Device:read_pixels` returns rows top to bottom.
 - **`Buffer.max_index` and `gpu.batch.quad_indices`:** `Pass:draw_indexed` rejects any draw where the index buffer's highest stored index (`max_index`) is `>=` the bound vertex buffer's vertex capacity—even if the drawn sub-range uses smaller indices. Size `gpu.batch.quad_indices(max_quads)` to match the paired vertex buffer's quad capacity (`4 * max_quads` vertices).
 - **Software OpenGL (Mesa `llvmpipe`):** `cui.app` defaults to CUI's software renderer on software GL drivers, making `Host:device()` return `nil`. Pass `renderer = app.RENDERER_OPENGL` in `app.create` (or set `CUI_RENDERER=opengl`) when testing on `llvmpipe`.
+- **`BLEND_ADDITIVE` vs `BLEND_PREMULTIPLIED_ADDITIVE`:** `BLEND_ADDITIVE` uses straight-alpha RGB factors (`SRC_ALPHA, ONE`), multiplying source RGB by source alpha before adding. For premultiplied lightmaps, halos, or glow shaders whose RGB is already scaled by alpha (or that output `vec4(light_rgb, 0.0)`), use `BLEND_PREMULTIPLIED_ADDITIVE` (`ONE, ONE` RGB; `ZERO, ONE` A) so emitted light is not attenuated or zeroed.
 - **No mipmaps in v1:** For zoomed 2D sprite atlases (`0.4x .. 2.5x`), pack sprites with 4-px premultiplied gutters and generate 1/2 and 1/4 levels with a `gl_VertexID` + `texelFetch` 2x2 box-filter pass (see `doc/how-to/isometric-lighting.md`).
 
 ## Quick reference patterns
