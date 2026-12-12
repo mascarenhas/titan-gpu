@@ -19,7 +19,7 @@
         "commands": "titan-uninstall titan-gpu"
       }
     ],
-    "note": "Requires Lua 5.5, Titan 0.6.5–0.6.x, and titan-cui 0.3.x. Native binaries resolve OpenGL 3.3 core or ES 3 entry points at run time through the context owner's loader with zero -lGL or -lEGL linker flags. Programs that do not import gpu.cui load no CUI module.",
+    "note": "Requires Lua 5.5, Titan 0.6.6–0.6.x, and titan-cui 0.3.x. Native binaries resolve OpenGL 3.3 core or ES 3 entry points at run time through the context owner's loader with zero -lGL or -lEGL linker flags. Programs that do not import gpu.cui load no CUI module.",
     "docsLabel": "Your first viewport",
     "docsHref": "/docs/tutorials/first-viewport/"
   },
@@ -43,7 +43,7 @@
         "commands": "cp -r \"$(titanc --print-root)/lib/titan-browser/0.6/cui\" out/\ncp -r \"$(titanc --print-root)/lib/titan-browser/0.6/gpu\" out/"
       }
     ],
-    "note": "Needs titan-browser >= 0.6.5, titan-cui-browser >= 0.3.0, wasi-sdk 34, and Binaryen 133. Ships zero custom WebAssembly imports and zero handwritten JavaScript.",
+    "note": "Needs titan-browser >= 0.6.6, titan-cui-browser >= 0.3.0, wasi-sdk 34, and Binaryen 133. Ships zero custom WebAssembly imports and zero handwritten JavaScript.",
     "docsLabel": "Browser builds and WebGL2 grants",
     "docsHref": "/docs/how-to/browser-and-grants/"
   },
@@ -64,7 +64,7 @@
       {
         "num": "03",
         "label": "Install the local rock",
-        "commands": "luarocks make titan-gpu-0.1.0-1.rockspec"
+        "commands": "luarocks make titan-gpu-0.1.1-1.rockspec"
       }
     ],
     "note": "make test runs OpenGL 3.3 core and ES 3 conformance on surfaceless EGL; make cui-test exercises gpu.cui Viewports on X11, Wayland, Cocoa, or Win32.",

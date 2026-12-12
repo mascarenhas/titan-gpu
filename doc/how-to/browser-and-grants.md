@@ -4,7 +4,7 @@ This guide shows how to compile a `titan-gpu` application to WebAssembly with `t
 
 ## Prerequisites
 
-- Titan `>= 0.6.5, < 0.7` and `titan-browser >= 0.6.5, < 0.7`, with `wasi-sdk` 34 (`WASI_SDK_PATH`) and Binaryen 133.
+- Titan `>= 0.6.6, < 0.7` and `titan-browser >= 0.6.6, < 0.7`, with `wasi-sdk` 34 (`WASI_SDK_PATH`) and Binaryen 133.
 - `titan-cui-browser >= 0.3.0, < 0.4` (when importing `gpu.cui` or `cui.*`).
 - `titan-gpu-browser`:
 

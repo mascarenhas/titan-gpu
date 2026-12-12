@@ -1,6 +1,6 @@
 # titan-gpu
 
-Portable render-pass 2D/3D GPU rendering for Titan (`>= 0.6.5, < 0.7`):
+Portable render-pass 2D/3D GPU rendering for Titan (`>= 0.6.6, < 0.7`):
 OpenGL 3.3 core and OpenGL ES 3.0 natively, WebGL2 in the browser, and
 zero-copy viewports inside `titan-cui` (`>= 0.3.0, < 0.4`).
 
@@ -64,7 +64,7 @@ a bare `{ ... }` argument in Titan is a named call.
 
 ## Installation
 
-Install the native rock (which depends on `titan >= 0.6.5, < 0.7` and
+Install the native rock (which depends on `titan >= 0.6.6, < 0.7` and
 `titan-cui >= 0.3.0, < 0.4`), and optionally the browser companion rock:
 
 ```sh
@@ -104,7 +104,7 @@ for full browser packaging and context-loss recovery.
 
 ## Building and testing from a checkout
 
-Requires Titan 0.6.5 (`titanc` on `PATH`); browser targets also require the
+Requires Titan 0.6.6 (`titanc` on `PATH`); browser targets also require the
 Titan browser SDK, wasi-sdk 34 (`WASI_SDK_PATH`), `titan-dts-gen`, Node 26+
 (`TITAN_NODE`), and headless Chromium (`TITAN_CHROME`).
 

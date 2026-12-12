@@ -1,9 +1,9 @@
 {
   "gpu": {
     "repo": "mascarenhas/titan-gpu",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "titanSeries": "0.6",
-    "titanMinimum": "0.6.5",
+    "titanMinimum": "0.6.6",
     "paths": [
       "doc",
       "skills/titan-gpu/SKILL.md",

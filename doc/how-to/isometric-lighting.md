@@ -17,7 +17,7 @@ Record `Batch:index_count()` boundaries between groups so one `Batch:upload` dri
 
 - **Floor tiles** (`0 .. floor_end`): drawn with `BLEND_ALPHA` (or `BLEND_PREMULTIPLIED` for premultiplied atlases).
 - **Walls and characters** (`floor_end .. walls_end`): sorted back-to-front by map depth; foreground wall tiles in front of the player pass `alpha = 0.3` to `Batch:corners` while their wall segments remain in the visibility occluder list so they continue casting shadows.
-- **Additive glows** (`walls_end .. end`): drawn last with `BLEND_ADDITIVE` using `Batch:fan`.
+- **Additive glows** (`walls_end .. end`): drawn last with `BLEND_ADDITIVE` using `Batch:fan` (for premultiplied glow or lightmap shaders whose RGB is already scaled by alpha or outputs `vec4(light_rgb, 0.0)`, use `BLEND_PREMULTIPLIED_ADDITIVE` so source alpha does not attenuate or zero the emitted light).
 
 ## 2. Render a visibility-polygon lightmap and multiply it over the floor
 
