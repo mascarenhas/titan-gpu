@@ -465,6 +465,10 @@ local function browser_runs(o)
          gate("without_gpu_grants", "none", {}),
          gate("cui_grants_only", "cui", { "/cui/" .. cui_file }),
          gate("capture_not_composed", "nocapture", { webgl }),
+         { name = "uncaught_gpu_error", image = "/out/gpu-grants.mjs", modules = { array = {} },
+           args = { array = { "-f", "^grants_test[.]test_uncaught_gpu_error$" } },
+           env = { GPU_TEST_GRANTS = "uncaught" },
+           expect_fail_output = "gpu.probe: formatted uncaught error" },
       } },
    }
    local path = o.out .. "/tests/browser-plan.json"

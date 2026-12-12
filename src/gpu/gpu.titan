@@ -198,9 +198,16 @@ const BLEND_ALPHA: Blend = Blend { enabled = true, src_color = FACTOR_SRC_ALPHA,
 const BLEND_PREMULTIPLIED: Blend = Blend { enabled = true, src_color = FACTOR_ONE,
                                           dst_color = FACTOR_ONE_MINUS_SRC_ALPHA, src_alpha = FACTOR_ONE,
                                           dst_alpha = FACTOR_ONE_MINUS_SRC_ALPHA, equation = EQUATION_ADD }
---- Adds color scaled by source alpha (glows, lights); keeps the target's alpha.
+--- Adds straight-alpha color scaled by source alpha (`SRC_ALPHA, ONE` RGB); keeps the target's alpha.
+-- For premultiplied light/glow shaders whose RGB is already scaled by alpha (or emits linear
+-- light with alpha 0), use `BLEND_PREMULTIPLIED_ADDITIVE`.
 const BLEND_ADDITIVE: Blend = Blend { enabled = true, src_color = FACTOR_SRC_ALPHA, dst_color = FACTOR_ONE,
                                       src_alpha = FACTOR_ZERO, dst_alpha = FACTOR_ONE, equation = EQUATION_ADD }
+--- Premultiplied additive (`ONE, ONE` RGB; `ZERO, ONE` A): adds source RGB directly without
+-- multiplying by source alpha and keeps the target's alpha.
+const BLEND_PREMULTIPLIED_ADDITIVE: Blend = Blend { enabled = true, src_color = FACTOR_ONE, dst_color = FACTOR_ONE,
+                                                    src_alpha = FACTOR_ZERO, dst_alpha = FACTOR_ONE,
+                                                    equation = EQUATION_ADD }
 --- Multiplies the target's color by the output color (lightmaps); keeps the target's alpha.
 const BLEND_MULTIPLY: Blend = Blend { enabled = true, src_color = FACTOR_DST_COLOR, dst_color = FACTOR_ZERO,
                                       src_alpha = FACTOR_ZERO, dst_alpha = FACTOR_ONE, equation = EQUATION_ADD }
@@ -349,4 +356,12 @@ end
 --- A color.
 function rgba(r: float, g: float, b: float, a: float): Color
   return Color { r = r, g = g, b = b, a = a }
+end
+
+local function format_gpu_error(err: Error): string
+  return err:text()
+end
+
+do
+  strings.convertible(Error { operation = "", message = "" }, format_gpu_error)
 end

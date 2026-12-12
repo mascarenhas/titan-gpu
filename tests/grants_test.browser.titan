@@ -110,3 +110,10 @@ function test_capture_not_composed(context: test.Context)
   dev:close()
   test.assert(dev.be.handles == 0, "Device:close closed every handle")
 end
+
+-- titan#477: uncaught gpu.Error formats via its registered __tostring metamethod
+-- on browser runs instead of "(error object is a userdata value)".
+function test_uncaught_gpu_error(_: test.Context)
+  needs("uncaught")
+  raise gpu.Error { operation = "gpu.probe", message = "formatted uncaught error" }
+end

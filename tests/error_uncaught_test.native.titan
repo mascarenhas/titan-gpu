@@ -1,0 +1,36 @@
+-- titan#477: an uncaught gpu.Error formats via its registered __tostring metamethod
+-- instead of "(error object is a userdata value)".
+local gpu = import "gpu"
+local os = import "os"
+local strings = import "string"
+local test = import "test"
+
+function test_uncaught_gpu_error_formats_via_tostring(_: test.Context)
+  if os.getenv("GPU_UNCAUGHT_ERROR_CHILD") == "1" then
+    raise gpu.Error { operation = "gpu.probe", message = "formatted uncaught error" }
+  end
+  const proc = os.spawn(
+    os.exepath(),
+    { "--filter=^error_uncaught_test[.]test_uncaught_gpu_error_formats_via_tostring$" },
+    os.with_parent_stdin,
+    os.with_merged_output,
+    os.with_env("GPU_UNCAUGHT_ERROR_CHILD", "1")
+  )
+  const buf = strings.writer()
+  const stdout? = proc.stdout
+  if stdout ~= nil then
+    defer stdout:close()
+    while true do
+      const chunk? = stdout:read()
+      if chunk == nil then break end
+      buf:write(chunk)
+    end
+  end
+  const out = buf:drain()
+  const st = proc:wait()
+  test.assert(st.code ~= 0, "uncaught gpu.Error child must fail, got code 0:\n" .. out)
+  test.assert(strings.find(out, "gpu.probe: formatted uncaught error", 1, true) ~= nil,
+    "expected formatted gpu.Error in uncaught output:\n" .. out)
+  test.assert(strings.find(out, "error object is a userdata value", 1, true) == nil,
+    "uncaught gpu.Error fell back to raw userdata message:\n" .. out)
+end
