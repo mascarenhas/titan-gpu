@@ -28,8 +28,8 @@
   },
   "titan": {
     "repo": "mascarenhas/titan",
-    "ref": "v0.6.6",
-    "sha": "532910a92580a61b71e18caf89b824a4204c404f",
+    "ref": "v0.6.7",
+    "sha": "0164473319a3b121e920456d72608ac07e120f08",
     "paths": [
       "doc/images/titan-logo.svg"
     ]
