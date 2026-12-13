@@ -14,6 +14,7 @@ record Device
   local const owner: ContextOwner
   local const epoch: integer
   local const owns_errors: boolean
+  local checked_uploads: boolean
   local const caps: Limits
   local const description: string
   --- `"opengl"` or `"webgl2"`.
@@ -35,7 +36,7 @@ local function new_device(be: Backend, owner: ContextOwner, epoch: integer, back
                           caps: Limits, description: string): Device
   const dev = Device { be = be, owner = owner, epoch = epoch, owns_errors = owner:gl_owns_errors(), caps = caps,
                        description = description, backend = backend, es = es, closed = false, poisoned = false,
-                       in_pass = false, objects = 0, resources = {}, doomed = {} }
+                       in_pass = false, checked_uploads = false, objects = 0, resources = {}, doomed = {} }
   be_attach(be, dev)
   return dev
 end
@@ -80,6 +81,17 @@ local function Device:enter(op: string): integer
     fail("gpu.lost", op .. ": the device's GL objects are gone")
   end
   return ticket
+end
+
+--- Enables per-upload GL error checks (default false). Outside a pass; enabling requires an
+-- owned error channel. Disabling on a foreign channel is allowed and never reads GL errors.
+function Device:set_checked_uploads(enabled: boolean)
+  const ticket = self:enter("set_checked_uploads")
+  defer self.owner:gl_release(ticket)
+  if enabled and not self.owns_errors then
+    fail("gpu.errors_foreign", "Device:set_checked_uploads: the GL error flag belongs to the host")
+  end
+  self.checked_uploads = enabled
 end
 
 -- Deletes the objects that waited for the context. The caller holds it, in this epoch.

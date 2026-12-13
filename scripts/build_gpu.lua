@@ -273,6 +273,9 @@ local function cmd_lint(o)
    if o.target == "browser" then append(tests, { "-T", "browser" }) end
    append(tests, { "--test", "--test-dir", ROOT .. "/tests", "-t", ROOT .. "/src;" .. ROOT .. "/tests",
                    "-I", ROOT .. "/src", "-I", ROOT .. "/tests" })
+   -- Keep source imports and their dependants on one interface even when an older gpu
+   -- provider is installed in the SDK (the white-box suites also import gpu.titan).
+   append(tests, o.target == "browser" and BROWSER_ROOTS or NATIVE_ROOTS)
    append(tests, TEST_SUPPORT)
    run(tests, o.env)
    if o.target ~= "browser" then
@@ -281,19 +284,25 @@ local function cmd_lint(o)
       append(cui_tests, LINT)
       append(cui_tests, { "--test", "--test-dir", ROOT .. "/tests-cui", "-t",
                           ROOT .. "/src;" .. ROOT .. "/tests-cui;" .. ROOT .. "/examples/viewport-demo",
-                          "-I", ROOT .. "/src", "app_support", "iso_room" })
+                          "-I", ROOT .. "/src" })
+      append(cui_tests, NATIVE_ROOTS)
+      append(cui_tests, { "app_support", "iso_room" })
       run(cui_tests, o.env)
       for _, example in ipairs({ "viewport-demo", "gpu-only", "gravity-assist" }) do
          local argv2 = { o.titanc }
          append(argv2, LINT)
-         append(argv2, { "-t", ROOT .. "/src;" .. ROOT .. "/examples/" .. example, "-I", ROOT .. "/src", "main" })
+         append(argv2, { "-t", ROOT .. "/src;" .. ROOT .. "/examples/" .. example, "-I", ROOT .. "/src" })
+         append(argv2, NATIVE_ROOTS)
+         argv2[#argv2 + 1] = "main"
          run(argv2, o.env)
       end
    else
       local grav = { o.titanc }
       append(grav, LINT)
       append(grav, { "-T", "browser", "-t", ROOT .. "/src;" .. ROOT .. "/examples/gravity-assist",
-                     "-I", ROOT .. "/src", "main" })
+                     "-I", ROOT .. "/src" })
+      append(grav, BROWSER_ROOTS)
+      grav[#grav + 1] = "main"
       run(grav, o.env)
    end
    io.write("lint", o.target == "browser" and " (browser)" or "", ": clean\n")

@@ -35,8 +35,12 @@ Standalone OpenGL hosts (SDL, GLFW, EGL, Qt `QOpenGLWidget`, GTK `GLArea`, or cu
 
 OpenGL maintains a single per-context error flag cleared by `glGetError()`. Calling `glGetError()` unconditionally inside a library breaks external hosts that check their own GL errors. `ContextOwner:gl_owns_errors()` separates the two cases:
 
-- **Owned error channel (`true`, used by `cui.app.App` and `host_context(true)`):** Factories and uploads drain stale errors, run, and check `glGetError()`, rolling back staged objects and raising `gpu.gl_error` if GL flagged an error. `Device:take_error()` is allowed.
+- **Owned error channel (`true`, used by `cui.app.App` and `host_context(true)`):** Factories and `read_pixels` drain stale errors and check `glGetError()`, rolling back staged objects and raising `gpu.gl_error` when GL flags an error. Draws and `Buffer:write`, `write_floats`, `write_indices`, and `Texture:write` do not poll the error flag by default, avoiding synchronous GPU-process round trips during each frame. `dev:set_checked_uploads(true)` enables a drain and check around each upload for debugging, on native and browser targets alike. `Device:take_error()` reads a pending flag explicitly; call it before another checked operation drains that flag.
 - **Foreign error channel (`false`, used by `cui.hud.Hud`, `cui.web.Hud`, and `host_context(false)`):** `gpu` never calls `glGetError()`, leaving host error diagnostics untouched, and `Device:take_error()` raises `gpu.errors_foreign`. The tradeoff is documented: a silent GL allocation failure on a foreign error channel is not caught by `glGetError()`.
+
+Checked uploads start disabled on every new device, including one opened after context restoration. `set_checked_uploads(false)` also works on a foreign channel without reading GL; enabling there raises `gpu.errors_foreign`. Both settings require a usable device outside a pass and respect the owner's exclusive section. Bounds, alignment, kind, epoch and ownership validation remain active regardless of the switch, and WebGL exceptions still propagate.
+
+An unchecked upload can fail by setting only a GL flag. Its data may remain unchanged; a later checked operation can discard that flag as stale. An unchecked index submission still raises the buffer's conservative maximum so a draw cannot read beyond the vertex buffer. This bound never decreases and can reject a draw even after a flagged upload failed. Checked mode preserves the previous bound when the error check fails.
 
 ## Allocation-level opacity on textures
 
@@ -60,7 +64,7 @@ Instead of exposing raw foreign-texture registration or App pre-render hooks in 
 
 ## Deliberate v1 boundaries
 
-`titan-gpu` 0.1 targets portable OpenGL 3.3 core, OpenGL ES 3.0, and WebGL2 with a small, auditable surface. The following capabilities are intentionally excluded from v1:
+`titan-gpu` 0.2 targets portable OpenGL 3.3 core, OpenGL ES 3.0, and WebGL2 with a small, auditable surface. The following capabilities are intentionally excluded from v1:
 
 - **No WGSL / WebGPU / Vulkan / Metal / Direct3D backends** (and no renderer-neutral HUD seam beyond OpenGL/WebGL2 `cui.hud` / `cui.web`).
 - **No MSAA, mipmaps, multiple render targets (MRT), float or depth textures, or compute shaders.** For zoomed 2D atlases without mipmaps, see the manual 2x2 downsample recipe in [How to render an isometric scene with dynamic lighting and wall cutaway](../how-to/isometric-lighting.md#3-build-a-manual-2x2-atlas-downsample-chain-for-smooth-zoom).

@@ -161,8 +161,8 @@ Returns `self.operation .. ": " .. self.message`.
 | `gpu.opaque_mismatch` | `create_target` requested plain vs opaque opacity contradicting the texture's locked opacity |
 | `gpu.borrowed` | `Texture:write` called on a borrowed texture (such as a `gpu.cui` viewport lease) |
 | `gpu.feedback` | `Pass:set_texture` bound the pass's own target color texture as a sampler input |
-| `gpu.gl_error` | GL reported an error on an owned error channel, failed object allocation, or a WebGL2 call threw |
-| `gpu.errors_foreign` | `Device:take_error` called when `owner:gl_owns_errors()` is `false` |
+| `gpu.gl_error` | A checked factory, readback or upload reported a GL error on an owned channel, object allocation failed, or a WebGL2 call threw |
+| `gpu.errors_foreign` | `Device:take_error` or `Device:set_checked_uploads(true)` called when `owner:gl_owns_errors()` is `false` |
 | `gpu.shader` | `#version` included in shader source, compile/link error, or program reflection mismatch against pipeline declarations |
 | `gpu.framebuffer` | Incomplete framebuffer status during target creation or texture clear |
 | `gpu.unsupported` | Unsupported GL/WebGL version, missing loader symbol, non-`FORMAT_RGBA8` target texture, or unsupported uniform array type |
@@ -261,6 +261,16 @@ function Device:limits(): Limits
 
 Returns the device's `Limits`.
 
+### `Device:set_checked_uploads`
+
+```titan signature
+function Device:set_checked_uploads(enabled: boolean)
+```
+
+Enables or disables GL error polling around `Buffer:write`, `Buffer:write_floats`, `Buffer:write_indices`, and `Texture:write`. Initially `false` on each new device on both native and browser targets. Does not affect factory or `read_pixels` checks, and does not check draws. Both settings require a usable device outside a pass and acquire the owner's exclusive section; neither reads GL or flushes deferred deletions.
+
+Enabling requires `owner:gl_owns_errors() == true` (`gpu.errors_foreign` otherwise). Disabling on a foreign channel is allowed. In checked mode, each nonempty upload drains stale flags before submission and checks afterward, raising `gpu.gl_error` for a reported error. Without checks, GL flag-only failures do not raise; validation and WebGL exception handling remain active. Enable this option on each replacement device to retain pre-0.2 immediate upload diagnostics.
+
 ### `Device:close`
 
 ```titan signature
@@ -275,7 +285,7 @@ Deletes every GL object still tracked by this device (subsequent use of its obje
 function Device:take_error(): integer
 ```
 
-Reads and clears the first pending GL error (`0` if none). Requires `owner:gl_owns_errors() == true`; raises `gpu.errors_foreign` on foreign host contexts (`cui.hud`, `host_context(false)`).
+Reads and clears the first pending GL error (`0` if none). Requires `owner:gl_owns_errors() == true`; raises `gpu.errors_foreign` on foreign host contexts (`cui.hud`, `host_context(false)`). Uploads and draws leave flags unchecked by default. Read them before a subsequent checked factory, readback or upload drains them as stale; this call does not attribute an error to a particular operation.
 
 ## CPU staging (`Floats` and `Indices`)
 
@@ -432,7 +442,7 @@ Index buffers are zero-initialized on creation so `max_index` starts safely at `
 function Buffer:write(offset: integer, bytes: string)
 ```
 
-Uploads raw packed bytes (for example from `string.pack`) at byte `offset`. For `BUFFER_VERTEX` and `BUFFER_UNIFORM` only (`BUFFER_INDEX` raises `gpu.kind`). Not callable inside a pass. Both `offset` and `#bytes` must be multiples of 4 within `byte_size`.
+Uploads raw packed bytes (for example from `string.pack`) at byte `offset`. For `BUFFER_VERTEX` and `BUFFER_UNIFORM` only (`BUFFER_INDEX` raises `gpu.kind`). Not callable inside a pass. Both `offset` and `#bytes` must be multiples of 4 within `byte_size`. GL flags are unchecked unless `Device:set_checked_uploads(true)` was called; WebGL exceptions still raise.
 
 ### `Buffer:write_floats`
 
@@ -440,7 +450,7 @@ Uploads raw packed bytes (for example from `string.pack`) at byte `offset`. For 
 function Buffer:write_floats(offset: integer, data: Floats, first: integer?, count: integer?)
 ```
 
-Uploads `count` floats starting at 0-based `first` (default `0`, remaining floats) into byte `offset` (multiple of 4). For `BUFFER_VERTEX` and `BUFFER_UNIFORM` only; not inside a pass.
+Uploads `count` floats starting at 0-based `first` (default `0`, remaining floats) into byte `offset` (multiple of 4). For `BUFFER_VERTEX` and `BUFFER_UNIFORM` only; not inside a pass. GL flags are unchecked unless checked uploads are enabled.
 
 ### `Buffer:write_indices`
 
@@ -448,7 +458,7 @@ Uploads `count` floats starting at 0-based `first` (default `0`, remaining float
 function Buffer:write_indices(offset: integer, data: Indices, first: integer?, count: integer?)
 ```
 
-Uploads `count` 32-bit indices starting at 0-based `first` into byte `offset` (multiple of 4). For `BUFFER_INDEX` only; not inside a pass. Tracks the buffer's conservative upper bound `max_index` after the upload succeeds so `Pass:draw_indexed` can reject out-of-bounds indices before dispatching to GL.
+Uploads `count` 32-bit indices starting at 0-based `first` into byte `offset` (multiple of 4). For `BUFFER_INDEX` only; not inside a pass. GL flags are unchecked unless checked uploads are enabled. Each nonthrowing unchecked submission raises the buffer's conservative upper bound `max_index`, even if GL only flags an error; the bound never decreases. This can reject a later `Pass:draw_indexed` with `gpu.range` although that failed submission left the old indices intact. A checked failure does not change the bound.
 
 ### `Buffer:is_closed`
 
@@ -510,7 +520,7 @@ Creates a 2D texture outside a pass.
 function Texture:write(x: integer, y: integer, width: integer, height: integer, pixels: string)
 ```
 
-Updates a sub-rectangle `(x, y, width, height)` with tightly packed rows from `v = y`. Not callable inside a pass. Raises `gpu.borrowed` on a lent texture (such as a `gpu.cui` lease), `gpu.opaque` on an opaque texture allocation, or `gpu.range` on out-of-bounds rectangles or mismatched byte lengths.
+Updates a sub-rectangle `(x, y, width, height)` with tightly packed rows from `v = y`. Not callable inside a pass. Raises `gpu.borrowed` on a lent texture (such as a `gpu.cui` lease), `gpu.opaque` on an opaque texture allocation, or `gpu.range` on out-of-bounds rectangles or mismatched byte lengths. GL flags are unchecked unless checked uploads are enabled; WebGL exceptions still raise.
 
 ### `Texture:is_closed`
 

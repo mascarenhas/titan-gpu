@@ -120,7 +120,7 @@ record Buffer
   const kind: integer
   --- Size in bytes.
   const byte_size: integer
-  -- Index buffers: the largest index stored (0 at creation: the buffer starts zeroed).
+  -- Index buffers: a conservative bound on submitted indices (starts zeroed; never decreases).
   local max_index: integer
   local closed: boolean
 end
@@ -156,7 +156,7 @@ local function Buffer:check_range(op: string, offset: integer, n: integer)
 end
 
 --- Replaces bytes at `offset` (from `string.pack`). Vertex and uniform buffers; not inside a
--- pass; offset and size are multiples of 4.
+-- pass; offset and size are multiples of 4. GL flags are polled only with checked uploads enabled.
 function Buffer:write(offset: integer, bytes: string)
   if self.kind == BUFFER_INDEX then fail("gpu.kind", "Buffer:write: index buffers take write_indices") end
   self:check_range("Buffer:write", offset, #bytes)
@@ -165,9 +165,10 @@ function Buffer:write(offset: integer, bytes: string)
   const ticket = dev:enter("Buffer:write")
   defer dev.owner:gl_release(ticket)
   dev:flush()
-  dev:drain_errors()
+  const checked = dev.checked_uploads
+  if checked then dev:drain_errors() end
   be_buffer_write(dev.be, self.kind, self.res.handle, offset, bytes)
-  dev:check_errors("Buffer:write")
+  if checked then dev:check_errors("Buffer:write") end
   dev:check_epoch("Buffer:write")
 end
 
@@ -180,7 +181,7 @@ local function float_range(data_count: integer, first: integer?, count: integer?
 end
 
 --- Replaces `count` floats at byte `offset` from `data[first ...]` (0-based; default: all
--- from `first`). Vertex and uniform buffers; not inside a pass.
+-- from `first`). Vertex and uniform buffers; not inside a pass. GL flags are unchecked by default.
 function Buffer:write_floats(offset: integer, data: Floats, first: integer?, count: integer?)
   if self.kind == BUFFER_INDEX then fail("gpu.kind", "Buffer:write_floats: index buffers take write_indices") end
   const f, n = float_range(data.count, first, count, "Buffer:write_floats")
@@ -190,14 +191,16 @@ function Buffer:write_floats(offset: integer, data: Floats, first: integer?, cou
   const ticket = dev:enter("Buffer:write_floats")
   defer dev.owner:gl_release(ticket)
   dev:flush()
-  dev:drain_errors()
+  const checked = dev.checked_uploads
+  if checked then dev:drain_errors() end
   be_buffer_write_floats(dev.be, self.kind, self.res.handle, offset, data.data, f, n)
-  dev:check_errors("Buffer:write_floats")
+  if checked then dev:check_errors("Buffer:write_floats") end
   dev:check_epoch("Buffer:write_floats")
 end
 
 --- Replaces `count` indices at byte `offset` from `data[first ...]` (0-based; default: all
--- from `first`). Index buffers only; not inside a pass.
+-- from `first`). Index buffers only; not inside a pass. Unless checked uploads are enabled, a
+-- nonthrowing submission raises the conservative index bound even if GL only flags an error.
 function Buffer:write_indices(offset: integer, data: Indices, first: integer?, count: integer?)
   if self.kind ~= BUFFER_INDEX then fail("gpu.kind", "Buffer:write_indices: not an index buffer") end
   const f, n = float_range(data.count, first, count, "Buffer:write_indices")
@@ -212,9 +215,10 @@ function Buffer:write_indices(offset: integer, data: Indices, first: integer?, c
   const ticket = dev:enter("Buffer:write_indices")
   defer dev.owner:gl_release(ticket)
   dev:flush()
-  dev:drain_errors()
+  const checked = dev.checked_uploads
+  if checked then dev:drain_errors() end
   be_buffer_write_indices(dev.be, self.kind, self.res.handle, offset, data.data, f, n)
-  dev:check_errors("Buffer:write_indices")
+  if checked then dev:check_errors("Buffer:write_indices") end
   dev:check_epoch("Buffer:write_indices")
   if top > self.max_index then self.max_index = top end
 end

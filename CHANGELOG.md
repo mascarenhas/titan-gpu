@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (2026-12-13)
+
+- **Breaking:** Buffer and texture sub-writes no longer poll GL errors by default
+  on native or browser targets, avoiding synchronous WebGL error reads in each
+  frame. Factories and `read_pixels` remain checked on owned error channels.
+- Add `Device:set_checked_uploads(enabled)` for per-upload diagnostics. Enable it
+  on each new device to retain pre-0.2 immediate upload errors. Foreign contexts
+  accept `false` and reject `true` without reading the host's flag.
+- Unchecked index submissions conservatively raise the draw-validation bound
+  even when GL reports a flag-only failure; a later indexed draw may therefore
+  reject. WebGL exceptions, range, ownership and epoch checks are unchanged.
+- `Device:take_error()` remains available for explicit diagnostics. Read a flag
+  before the next checked operation drains it as stale.
+
+Requires `titan >= 0.6.6, < 0.7`, `titan-browser >= 0.6.6, < 0.7`,
+and `titan-cui >= 0.3.0, < 0.4`. The browser companion must match `0.2.0`.
+Applications constraining `titan-gpu < 0.2` must update that constraint to adopt
+this release.
+
 ## 0.1.1 (2026-12-12)
 
 Premultiplied additive blend preset, readable uncaught `gpu.Error` formatting,

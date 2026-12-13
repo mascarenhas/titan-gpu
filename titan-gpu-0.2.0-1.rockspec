@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-gpu"
-version = "0.1.1-1"
+version = "0.2.0-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan-gpu.git",
-   tag = "v0.1.1",
+   tag = "v0.2.0",
 }
 description = {
    summary = "Portable 2D/3D GPU rendering for Titan, with zero-copy titan-cui viewports",
