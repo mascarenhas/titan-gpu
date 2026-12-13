@@ -70,7 +70,7 @@ GPU vertex and index buffers created by `Mesh:upload`. Close with `defer buffers
 function Mesh:upload(dev: gpu.Device): MeshBuffers
 ```
 
-Creates static `BUFFER_VERTEX` and `BUFFER_INDEX` buffers on `dev` and uploads `self.vertices` and `self.indices`. Call outside a render pass. If either buffer creation or upload fails, the partially created vertex buffer is closed before the error propagates.
+Creates static `BUFFER_VERTEX` and `BUFFER_INDEX` buffers on `dev` and uploads `self.vertices` and `self.indices`. Call outside a render pass. If either buffer creation or upload raises, the partially created buffers are closed before the error propagates. Allocations are checked on an owned error channel; uploads follow `dev`'s checked-upload setting (disabled by default). Enable checked uploads before this call for immediate error attribution: index-buffer creation can otherwise drain a flag left by the vertex upload.
 
 ### `MeshBuffers:draw`
 

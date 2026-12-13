@@ -53,7 +53,9 @@ end
 ### Choosing `owns_errors`
 
 - Leave `owns_errors = false` (the default) when integrating into an engine or host that inspects `glGetError()` itself. `gpu` will never call `glGetError()`, preserving any host error flags; calling `dev:take_error()` raises `gpu.errors_foreign`.
-- Pass `owns_errors = true` when `gpu` is the sole user of the context's error channel and you want every factory and upload to drain and check `glGetError()` (raising `gpu.gl_error` with automatic factory rollback on error).
+- Pass `owns_errors = true` when `gpu` is the sole user of the context's error channel. Factories and readback drain and check `glGetError()`, with automatic factory rollback on error. Uploads and draws are unchecked by default. For per-upload diagnostics, call `dev:set_checked_uploads(true)` outside a pass; disable them again with `dev:set_checked_uploads(false)`. Alternatively, call `dev:take_error()` immediately after a suspect upload, before the next checked operation drains its flag. Enabling checks on a foreign channel raises `gpu.errors_foreign`; disabling there is allowed.
+
+To retain the pre-0.2 immediate upload-error behavior, enable checked uploads on each newly opened device, including replacements after context restoration. The same policy applies on native OpenGL and browser WebGL2.
 
 ## 2. Coexist with a native `cui.hud` overlay
 

@@ -98,7 +98,7 @@ end
 
 --- Replaces a `width` x `height` rectangle at (`x`, `y`) with `pixels` (rows from v = `y`).
 -- Not inside a pass. Raises `gpu.borrowed` on a lent texture and `gpu.opaque` on an opaque
--- allocation (whose alpha must stay 1).
+-- allocation (whose alpha must stay 1). GL flags are unchecked by default.
 function Texture:write(x: integer, y: integer, width: integer, height: integer, pixels: string)
   if self.closed then fail("gpu.closed", "Texture:write: texture used after close") end
   if self.borrowed then fail("gpu.borrowed", "Texture:write: the texture is lent by another owner") end
@@ -113,9 +113,10 @@ function Texture:write(x: integer, y: integer, width: integer, height: integer, 
   const ticket = dev:enter("Texture:write")
   defer dev.owner:gl_release(ticket)
   dev:flush()
-  dev:drain_errors()
+  const checked = dev.checked_uploads
+  if checked then dev:drain_errors() end
   be_texture_write(dev.be, self.handle, self.format, x, y, width, height, pixels)
-  dev:check_errors("Texture:write")
+  if checked then dev:check_errors("Texture:write") end
   dev:check_epoch("Texture:write")
 end
 

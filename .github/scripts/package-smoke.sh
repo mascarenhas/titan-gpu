@@ -5,12 +5,12 @@
 #
 # Checks:
 # 1. Refuses ~/.local/titan and verifies TITAN_PREFIX is an isolated installed SDK.
-# 2. Packs and installs titan-gpu-0.1.1-1.src.rock from this checkout.
+# 2. Packs and installs titan-gpu-0.2.0-1.src.rock from this checkout.
 # 3. Verifies dist/modules, LICENSE, doc/, examples/, skills/ payload.
 # 4. Builds & runs examples/gpu-only against the installed SDK alone (dynamic and
 #    --static on POSIX; dynamic on Windows) with zero cui/GL/EGL NEEDED on Linux.
 # 5. Builds & typechecks an outside gpu.cui consumer against the installed SDK alone.
-# 6. With GPU_SMOKE_BROWSER=1: packs & installs titan-gpu-browser-0.1.1-1.src.rock,
+# 6. With GPU_SMOKE_BROWSER=1: packs & installs titan-gpu-browser-0.2.0-1.src.rock,
 #    verifies lib/titan-browser/0.6/{gpu.a,gpu/webgl.bindings.mjs,gpu/capture.bindings.mjs,gpu/LICENSE},
 #    links an outside gpu+cui browser consumer against the installed SDK alone (0 custom
 #    Wasm imports), and uninstalls both rocks leaving zero gpu residue.
@@ -25,8 +25,8 @@ unset ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_EXTRA_CPPFLAG
 die() { echo "package-smoke: $*" >&2; exit 1; }
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-rockspec=titan-gpu-0.1.1-1.rockspec
-browser_rockspec=titan-gpu-browser-0.1.1-1.rockspec
+rockspec=titan-gpu-0.2.0-1.rockspec
+browser_rockspec=titan-gpu-browser-0.2.0-1.rockspec
 smoke_browser=${GPU_SMOKE_BROWSER:-0}
 case $smoke_browser in 0 | 1) ;; *) die "GPU_SMOKE_BROWSER must be 0 or 1" ;; esac
 
@@ -96,9 +96,9 @@ lr() {
 
 remove_rock() {
   if ((windows)); then
-    MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$uninstall") $1 0.1.1-1"
+    MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$uninstall") $1 0.2.0-1"
   else
-    "$uninstall" "$1" 0.1.1-1
+    "$uninstall" "$1" 0.2.0-1
   fi
 }
 
@@ -131,7 +131,7 @@ fi
 
 src="$work/src"
 git clone -q --no-hardlinks "$repo" "$src"
-git -C "$src" -c user.name=smoke -c user.email=smoke@local -c tag.gpgsign=false tag -f v0.1.1 HEAD >/dev/null
+git -C "$src" -c user.name=smoke -c user.email=smoke@local -c tag.gpgsign=false tag -f v0.2.0 HEAD >/dev/null
 if ((windows)); then
   src_url="git+file://$(cygpath -m "$src")"
 else
@@ -156,10 +156,10 @@ pack_dir="$work/pack"
 mkdir -p "$pack_dir"
 rewrite_rockspec "$src/$rockspec" "$pack_dir/$rockspec"
 (cd "$pack_dir" && lr pack "$rockspec")
-native_rock="$pack_dir/titan-gpu-0.1.1-1.src.rock"
+native_rock="$pack_dir/titan-gpu-0.2.0-1.src.rock"
 [ -f "$native_rock" ] || die "missing packed $native_rock"
 
-echo "package-smoke: installing titan-gpu-0.1.1-1 into $prefix_m"
+echo "package-smoke: installing titan-gpu-0.2.0-1 into $prefix_m"
 installed_native=1
 (cd "$pack_dir" && lr install "$native_rock")
 if ((windows)); then
@@ -168,7 +168,7 @@ else
   [ -f "$prefix_u/lib/titan/0.6/gpu.so" ] || die "gpu.so not published"
   [ -f "$prefix_u/lib/titan/0.6/gpu.a" ] || die "gpu.a not published"
 fi
-rock_dir="$prefix_u/lib/luarocks/rocks-5.5/titan-gpu/0.1.1-1"
+rock_dir="$prefix_u/lib/luarocks/rocks-5.5/titan-gpu/0.2.0-1"
 [ -f "$rock_dir/LICENSE" ] || die "LICENSE missing from rock dir"
 [ -f "$rock_dir/doc/index.md" ] || die "doc/index.md missing from rock dir"
 [ -f "$rock_dir/skills/titan-gpu/SKILL.md" ] || die "skills/titan-gpu/SKILL.md missing from rock dir"
@@ -221,10 +221,10 @@ TITAN
 if ((smoke_browser)); then
   rewrite_rockspec "$src/$browser_rockspec" "$pack_dir/$browser_rockspec"
   (cd "$pack_dir" && lr pack "$browser_rockspec")
-  browser_rock="$pack_dir/titan-gpu-browser-0.1.1-1.src.rock"
+  browser_rock="$pack_dir/titan-gpu-browser-0.2.0-1.src.rock"
   [ -f "$browser_rock" ] || die "missing packed $browser_rock"
 
-  echo "package-smoke: installing titan-gpu-browser-0.1.1-1 into $prefix_m"
+  echo "package-smoke: installing titan-gpu-browser-0.2.0-1 into $prefix_m"
   installed_browser=1
   (cd "$pack_dir" && lr install "$browser_rock")
 
