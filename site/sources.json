@@ -1,7 +1,7 @@
 {
   "gpu": {
     "repo": "mascarenhas/titan-gpu",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "titanSeries": "0.6",
     "titanMinimum": "0.6.6",
     "paths": [

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 (2026-12-13)
+
+- Widen `titan-cui` / `titan-cui-browser` dependency bounds to
+  `>= 0.3.0, < 0.5` so `titan-gpu` and `titan-gpu-browser` install and build
+  cleanly alongside `titan-cui 0.4.0` (mobile touch scrolling, density,
+  missing-glyph rendering, expanded Lucide icons, and viewport metadata).
+- Reinstall `titan-gpu-browser` when upgrading `titan-cui-browser` from
+  `0.3.x` to `0.4.0` so the static browser archive (`gpu.a`) links against the
+  `0.4.0` `cui.a` module prefix.
+
+Requires `titan >= 0.6.6, < 0.7`, `titan-browser >= 0.6.6, < 0.7`,
+and `titan-cui >= 0.3.0, < 0.5`. The browser companion must match `0.2.1`.
+
 ## 0.2.0 (2026-12-13)
 
 - **Breaking:** Buffer and texture sub-writes no longer poll GL errors by default
