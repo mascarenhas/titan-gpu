@@ -2,7 +2,7 @@
 
 Portable render-pass 2D/3D GPU rendering for Titan (`>= 0.6.6, < 0.7`):
 OpenGL 3.3 core and OpenGL ES 3.0 natively, WebGL2 in the browser, and
-zero-copy viewports inside `titan-cui` (`>= 0.3.0, < 0.4`).
+zero-copy viewports inside `titan-cui` (`>= 0.3.0, < 0.5`).
 
 Every native OpenGL entry point is resolved at run time through the context
 owner's loader (`cui.app`, `cui.hud`, SDL, GLFW, or EGL); the native provider
@@ -65,7 +65,7 @@ a bare `{ ... }` argument in Titan is a named call.
 ## Installation
 
 Install the native rock (which depends on `titan >= 0.6.6, < 0.7` and
-`titan-cui >= 0.3.0, < 0.4`), and optionally the browser companion rock:
+`titan-cui >= 0.3.0, < 0.5`), and optionally the browser companion rock:
 
 ```sh
 luarocks install titan-gpu
