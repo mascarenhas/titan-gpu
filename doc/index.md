@@ -1,6 +1,6 @@
 # titan-gpu
 
-`titan-gpu` provides a portable, render-pass 2D/3D GPU rendering API for Titan (`>= 0.6.6, < 0.7`) across five modules: `gpu`, `gpu.math`, `gpu.mesh`, `gpu.batch`, and `gpu.cui`. Natively, `gpu` runs on OpenGL 3.3 core or OpenGL ES 3.0 by resolving entry points through the context owner's loader (`cui.app`, `cui.hud`, SDL, GLFW, or EGL) without linking GL, EGL, or window-system libraries. In the browser (`titan-gpu-browser`), `gpu` drives a borrowed `WebGL2RenderingContext` through `titan.browser` reflection and bounded zero-copy sinks, with zero custom WebAssembly imports and zero authored JavaScript.
+`titan-gpu` provides a portable, render-pass 2D/3D GPU rendering API for Titan (`>= 0.7.0`) across five modules: `gpu`, `gpu.math`, `gpu.mesh`, `gpu.batch`, and `gpu.cui`. Natively, `gpu` runs on OpenGL 3.3 core or OpenGL ES 3.0 by resolving entry points through the context owner's loader (`cui.app`, `cui.hud`, SDL, GLFW, or EGL) without linking GL, EGL, or window-system libraries. In the browser (`titan-gpu-browser`), `gpu` drives a borrowed `WebGL2RenderingContext` through `titan.browser` reflection and bounded zero-copy sinks, with zero custom WebAssembly imports and zero authored JavaScript.
 
 ```titan module
 local cui = import "cui"

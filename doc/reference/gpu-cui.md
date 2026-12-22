@@ -1,6 +1,6 @@
 # `gpu.cui` reference
 
-Zero-copy integration between `gpu` and `titan-cui` (`>= 0.3.0, < 0.5`). Available on both native and browser targets. Programs that do not import `gpu.cui` load no `cui` module and link no CUI provider.
+Zero-copy integration between `gpu` and `titan-cui` (`~> 0.5`). Available on both native and browser targets. Programs that do not import `gpu.cui` load no `cui` module and link no CUI provider.
 
 ```titan signature
 local cui = import "cui"

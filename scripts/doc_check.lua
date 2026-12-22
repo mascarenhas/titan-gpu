@@ -739,15 +739,15 @@ local function lint_env(target, opts, sdk)
    if target == "native" then
       local paths = { opts.native }
       if opts.cui then paths[#paths + 1] = opts.cui end
-      paths[#paths + 1] = sdk.root .. "/lib/titan/0.6"
-      return "TITAN_PATH_0_6=" .. q(table.concat(paths, ";")), ""
+      paths[#paths + 1] = sdk.root .. "/lib/titan/0.7"
+      return "TITAN_PATH_0_7=" .. q(table.concat(paths, ";")), ""
    end
-   local profile_file = sdk.root .. "/lib/titan-browser/0.6/build-profile"
+   local profile_file = sdk.root .. "/lib/titan-browser/0.7/build-profile"
    local profile = file_exists(profile_file) and read_file(profile_file):gsub("%s+", "") or "production"
    local paths = { opts.browser }
    if opts.cui_browser then paths[#paths + 1] = opts.cui_browser end
-   paths[#paths + 1] = sdk.root .. "/lib/titan-browser/0.6"
-   return "TITAN_PATH_0_6=" .. q(table.concat(paths, ";")) .. " TITAN_BUILD_PROFILE=" .. q(profile), "-T browser"
+   paths[#paths + 1] = sdk.root .. "/lib/titan-browser/0.7"
+   return "TITAN_PATH_0_7=" .. q(table.concat(paths, ";")) .. " TITAN_BUILD_PROFILE=" .. q(profile), "-T browser"
 end
 
 local function lint_target(target, units, opts, sdk, work, skip)

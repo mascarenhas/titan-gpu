@@ -9,6 +9,6 @@ path="$gpu_root/build/linux-production"
 if [ -d "$cui_root/build/linux-production" ]; then
   path="$path;$cui_root/build/linux-production"
 fi
-export TITAN_PATH_0_6="$path;;"
+export TITAN_PATH_0_7="$path;;"
 titanc -q --incremental --tree "$here/src" -o "$here/build/native" --exe "$here/build/native/arcane-library" main
 echo "built $here/build/native/arcane-library"

@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-gpu"
-version = "0.2.1-1"
+version = "0.3.0-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan-gpu.git",
-   tag = "v0.2.1",
+   tag = "v0.3.0",
 }
 description = {
    summary = "Portable 2D/3D GPU rendering for Titan, with zero-copy titan-cui viewports",
@@ -26,8 +26,8 @@ The browser companion is the separate titan-gpu-browser rock.
 -- imports cui, and a binary rock is not rebuilt on the user's machine.
 dependencies = {
    "lua ~> 5.5",
-   "titan >= 0.6.6, < 0.7",
-   "titan-cui >= 0.3.0, < 0.5",
+   "titan ~> 0.7",
+   "titan-cui ~> 0.5",
 }
 
 -- scripts/build_gpu.lua holds all build logic; TITAN_BUILD_PROFILE and TITAN_JOBS pass through

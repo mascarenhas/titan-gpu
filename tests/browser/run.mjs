@@ -180,6 +180,9 @@ async function main() {
           if (full.code === 0) problems.push("expected nonzero exit for uncaught gpu.Error");
           if (!combined.includes(run.expect_fail_output)) problems.push(`expected ${JSON.stringify(run.expect_fail_output)} in output`);
           if (combined.includes("error object is a userdata value")) problems.push("uncaught gpu.Error fell back to raw userdata message");
+          if (combined.includes("<none>:0") || !/\.titan:\d+/.test(combined)) {
+            problems.push("uncaught gpu.Error lacked a symbolized .titan:line trace");
+          }
         } else if (full.kind !== "returned" || full.code !== 0) problems.push(`suite ended ${full.kind} with status ${full.code}`);
       } else {
         problems.push("the page never reported its state");

@@ -169,12 +169,12 @@ async function buildOrder(opts, orderName, titanPath) {
   if (!opts.skipBuild) {
     await mkdir(objDir, { recursive: true });
     const tree = `${HERE};${join(ROOT, "examples/viewport-demo")}`;
-    console.log(`\n== Building ${orderName} (TITAN_PATH_0_6=${titanPath}) ==`);
+    console.log(`\n== Building ${orderName} (TITAN_PATH_0_7=${titanPath}) ==`);
     execFileSync(opts.titanc, [
       "-q", "--incremental", "-T", "browser", "--tree", tree, "-o", objDir, "--exe", outMjs, "cui_browser_gate",
     ], {
       cwd: ROOT,
-      env: { ...process.env, TITAN_PATH_0_6: titanPath },
+      env: { ...process.env, TITAN_PATH_0_7: titanPath },
       stdio: "inherit",
     });
   }

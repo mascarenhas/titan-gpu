@@ -459,7 +459,7 @@ async function main() {
   ], {
     env: {
       ...process.env,
-      TITAN_PATH_0_6: nativeTitanPath,
+      TITAN_PATH_0_7: nativeTitanPath,
       LIBGL_ALWAYS_SOFTWARE: "1",
       CUI_RENDERER: "opengl",
       CUI_SCALE: "1",
@@ -481,7 +481,7 @@ async function main() {
   ], {
     env: {
       ...process.env,
-      TITAN_PATH_0_6: nativeTitanPath,
+      TITAN_PATH_0_7: nativeTitanPath,
       LIBGL_ALWAYS_SOFTWARE: "1",
       CUI_RENDERER: "opengl",
       CUI_SCALE: "1",
@@ -498,7 +498,7 @@ async function main() {
   try {
     wlOut = execFileSync("cage", [
       "--", "sh", "-c",
-      `unset DISPLAY; TITAN_PATH_0_6='${nativeTitanPath}' LIBGL_ALWAYS_SOFTWARE=1 CUI_RENDERER=opengl CUI_SCALE=1 CUI_SCREENSHOT='${wlShotPath}' CUI_SCREENSHOT_FRAMES=5 '${opts.nativeBin}' --preset=1 --launch --steps=240 --freeze --opengl`,
+      `unset DISPLAY; TITAN_PATH_0_7='${nativeTitanPath}' LIBGL_ALWAYS_SOFTWARE=1 CUI_RENDERER=opengl CUI_SCALE=1 CUI_SCREENSHOT='${wlShotPath}' CUI_SCREENSHOT_FRAMES=5 '${opts.nativeBin}' --preset=1 --launch --steps=240 --freeze --opengl`,
     ], {
       env: { ...process.env, WLR_BACKENDS: "headless", WLR_LIBINPUT_NO_DEVICES: "1", XDG_RUNTIME_DIR: xdg },
       encoding: "utf8",

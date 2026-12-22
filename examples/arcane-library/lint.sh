@@ -11,7 +11,7 @@ npath="$gpu/build/linux-production"
 [ -d "$cui/build/linux-production" ] && npath="$npath;$cui/build/linux-production"
 bpath="$gpu/build/browser-production"
 [ -d "$cui/build/browser-production/provider" ] && bpath="$bpath;$cui/build/browser-production/provider"
-TITAN_PATH_0_6="$npath;;" titanc $lint -t "$here/src" $modules
+TITAN_PATH_0_7="$npath;;" titanc $lint -t "$here/src" $modules
 echo "lint (native): clean"
-TITAN_PATH_0_6="$bpath" titanc $lint -T browser -t "$here/src" $modules
+TITAN_PATH_0_7="$bpath" titanc $lint -T browser -t "$here/src" $modules
 echo "lint (browser): clean"

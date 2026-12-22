@@ -11,7 +11,7 @@ cui=${CUI_ROOT:-$(cd "$gpu/.." && pwd)/titan-cui}
 shot=${1:-400}
 npath="$gpu/build/linux-production"
 [ -d "$cui/build/linux-production" ] && npath="$npath;$cui/build/linux-production"
-export TITAN_PATH_0_6="$npath;;"
+export TITAN_PATH_0_7="$npath;;"
 mkdir -p "$here/shots" "$here/build"
 disp=:$((90 + $$ % 9))
 Xvfb "$disp" -screen 0 1280x800x24 >/dev/null 2>&1 &
