@@ -24,7 +24,7 @@ Neither manifest grants DOM access, `getExtension`, canvas creation, or arbitrar
 
 ## 1. Compile the WebAssembly image
 
-Match `TITAN_BUILD_PROFILE` to the installed browser SDK, then compile your program with `-T browser`:
+Compile your program with `-T browser`:
 
 ```sh
 titanc -T browser --tree src -o out --exe out/app.mjs main

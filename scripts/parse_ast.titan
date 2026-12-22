@@ -1,0 +1,833 @@
+-- Parses one Titan source file with the installed Titan 0.7 compiler parser and
+-- emits a compact JSON representation of top-level declarations (and purity
+-- nodes for api_contract.lua) matching the Ast.* schema consumed by
+-- api_surface.lua, api_contract.lua, doc_snippets.lua, and doc_check.lua.
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local strings = import "string"
+
+local function line_of(span: source.Span): integer
+  const line, _ = span:line_column()
+  return line
+end
+
+local function write_json_string(w: strings.StringWriter, s: string)
+  w:write('"')
+  const hex = "0123456789abcdef"
+  for i = 1, #s do
+    const b = strings.byte(s, i)
+    if b == 34 then
+      w:write('\\"')
+    elseif b == 92 then
+      w:write('\\\\')
+    elseif b == 10 then
+      w:write('\\n')
+    elseif b == 13 then
+      w:write('\\r')
+    elseif b == 9 then
+      w:write('\\t')
+    elseif b == 8 then
+      w:write('\\b')
+    elseif b == 12 then
+      w:write('\\f')
+    elseif b < 32 then
+      w:write('\\u00')
+      w:write(strings.sub(hex, (b >> 4) + 1, (b >> 4) + 1))
+      w:write(strings.sub(hex, (b & 15) + 1, (b & 15) + 1))
+    else
+      w:write(strings.sub(s, i, i))
+    end
+  end
+  w:write('"')
+end
+
+local function write_loc(w: strings.StringWriter, span: source.Span)
+  w:write(',"loc":{"line":')
+  w:write(strings.tostring(line_of(span)))
+  w:write('}')
+end
+
+local function emit_type_node(w: strings.StringWriter, ty: syntax.TypeSyntax,
+                              typeargs: (const {syntax.TypeSyntax})?)
+  w:write('{"_tag":')
+  case ty.kind
+  when nil_type() then
+    write_json_string(w, "Ast.TypeNil")
+  when boolean() then
+    write_json_string(w, "Ast.TypeBoolean")
+  when integer() then
+    write_json_string(w, "Ast.TypeInteger")
+  when float() then
+    write_json_string(w, "Ast.TypeFloat")
+  when string() then
+    write_json_string(w, "Ast.TypeString")
+  when value() then
+    write_json_string(w, "Ast.TypeValue")
+  when named(id) then
+    write_json_string(w, "Ast.TypeName")
+    w:write(',"name":')
+    write_json_string(w, id.text)
+    if typeargs ~= nil and #typeargs > 0 then
+      w:write(',"typeargs":[')
+      for i = 1, #typeargs do
+        if i > 1 then w:write(',') end
+        emit_type(w, typeargs[i], nil)
+      end
+      w:write(']')
+    end
+  when qualified(mod_id, name_id) then
+    write_json_string(w, "Ast.TypeQualName")
+    w:write(',"module":')
+    write_json_string(w, mod_id.text)
+    w:write(',"name":')
+    write_json_string(w, name_id.text)
+    if typeargs ~= nil and #typeargs > 0 then
+      w:write(',"typeargs":[')
+      for i = 1, #typeargs do
+        if i > 1 then w:write(',') end
+        emit_type(w, typeargs[i], nil)
+      end
+      w:write(']')
+    end
+  when applied(base, arguments) then
+    case base.kind
+    when named(_) then
+      w:write('}')
+      -- Re-emit cleanly via recursion on unwrapped base with arguments:
+      -- unreachable because we handle applied before writing opening brace below.
+      raise "unreachable"
+    else
+      write_json_string(w, "Ast.TypeValue")
+    end
+  when grouped(_) then
+    write_json_string(w, "Ast.TypeValue")
+  when callable(inputs, results) then
+    write_json_string(w, "Ast.TypeFunction")
+    w:write(',"argtypes":[')
+    for i = 1, #inputs.fixed do
+      if i > 1 then w:write(',') end
+      emit_type(w, inputs.fixed[i], nil)
+    end
+    w:write(']')
+    const vtail? = inputs.tail
+    if vtail ~= nil then
+      w:write(',"varargtype":')
+      emit_type(w, vtail.annotation, nil)
+    end
+    w:write(',"rettypes":[')
+    if results ~= nil then
+      for i = 1, #results.fixed do
+        if i > 1 then w:write(',') end
+        emit_type(w, results.fixed[i], nil)
+      end
+    end
+    w:write(']')
+    if results ~= nil then
+      const ftail? = results.tail
+      if ftail ~= nil then
+        w:write(',"flexrettype":')
+        emit_type(w, ftail.annotation, nil)
+      end
+    end
+  when array(elem) then
+    write_json_string(w, "Ast.TypeArray")
+    w:write(',"isconst":false,"const_optional":false,"subtype":')
+    emit_type(w, elem, nil)
+  when qualified_array(elem, is_view, _) then
+    write_json_string(w, "Ast.TypeArray")
+    w:write(',"isconst":true,"const_optional":')
+    w:write(is_view and "true" or "false")
+    w:write(',"subtype":')
+    emit_type(w, elem, nil)
+  when map(key_ty, elem_ty) then
+    write_json_string(w, "Ast.TypeMap")
+    w:write(',"keystype":')
+    emit_type(w, key_ty, nil)
+    w:write(',"valuestype":')
+    emit_type(w, elem_ty, nil)
+  when option(inner) then
+    write_json_string(w, "Ast.TypeOption")
+    w:write(',"basetype":')
+    emit_type(w, inner, nil)
+  when c_name(id) then
+    write_json_string(w, "Ast.TypeForeignName")
+    w:write(',"name":')
+    write_json_string(w, id.text)
+  when c_pointer(base, immutable) then
+    write_json_string(w, "Ast.TypeCPointer")
+    w:write(',"const":')
+    w:write(immutable and "true" or "false")
+    w:write(',"subtype":')
+    emit_type(w, base, nil)
+  when c_array(elem, immutable) then
+    write_json_string(w, "Ast.TypeCArray")
+    w:write(',"const":')
+    w:write(immutable and "true" or "false")
+    w:write(',"base":')
+    emit_type(w, elem, nil)
+  when owned(storage) then
+    write_json_string(w, "Ast.TypeOwned")
+    w:write(',"subtype":')
+    emit_type(w, storage, nil)
+  when c_function(inputs, result, _) then
+    write_json_string(w, "Ast.TypeForeignFunction")
+    w:write(',"argtypes":[')
+    for i = 1, #inputs do
+      if i > 1 then w:write(',') end
+      emit_type(w, inputs[i], nil)
+    end
+    w:write('],"rettypes":[')
+    case result.kind
+    when nil_type() then
+    else
+      emit_type(w, result, nil)
+    end
+    w:write(']')
+  end
+  write_loc(w, ty.span)
+  w:write('}')
+end
+
+local function emit_type(w: strings.StringWriter, ty: syntax.TypeSyntax,
+                         typeargs: (const {syntax.TypeSyntax})?)
+  case ty.kind
+  when applied(base, arguments) then
+    emit_type(w, base, arguments.items)
+    return
+  when grouped(inner) then
+    emit_type(w, inner, typeargs)
+    return
+  else
+  end
+  emit_type_node(w, ty, typeargs)
+end
+
+local function emit_type_params(w: strings.StringWriter, tps: const {syntax.TypeParameter})
+  w:write('"typeparams":[')
+  for i = 1, #tps do
+    if i > 1 then w:write(',') end
+    w:write('{"name":')
+    write_json_string(w, tps[i].name.text)
+    w:write('}')
+  end
+  w:write(']')
+end
+
+local function emit_params(w: strings.StringWriter, params: const {syntax.Parameter},
+                           vararg: syntax.Tail?)
+  w:write('"params":[')
+  for i = 1, #params do
+    if i > 1 then w:write(',') end
+    w:write('{"name":')
+    write_json_string(w, params[i].name.text)
+    w:write(',"type":')
+    emit_type(w, params[i].annotation, nil)
+    w:write('}')
+  end
+  if vararg ~= nil then
+    if #params > 0 then w:write(',') end
+    w:write('{"name":"...","type":')
+    emit_type(w, vararg.annotation, nil)
+    w:write('}')
+  end
+  w:write(']')
+end
+
+local function emit_returns(w: strings.StringWriter, fixed: const {syntax.TypeSyntax},
+                            flex: syntax.Tail?)
+  w:write('"rettypes":[')
+  for i = 1, #fixed do
+    if i > 1 then w:write(',') end
+    emit_type(w, fixed[i], nil)
+  end
+  w:write(']')
+  if flex ~= nil then
+    w:write(',"flexrettype":')
+    emit_type(w, flex.annotation, nil)
+  end
+end
+
+local function emit_purity_tag(w: strings.StringWriter, count: {integer},
+                               tag: string, span: source.Span,
+                               name: string?)
+  if count[1] > 0 then w:write(',') end
+  count[1] = count[1] + 1
+  w:write('{"_tag":')
+  write_json_string(w, tag)
+  if name ~= nil then
+    w:write(',"name":')
+    write_json_string(w, name)
+  end
+  write_loc(w, span)
+  w:write('}')
+end
+
+local function scan_type(w: strings.StringWriter, count: {integer}, ty: syntax.TypeSyntax)
+  case ty.kind
+  when c_name(_) then
+    emit_purity_tag(w, count, "Ast.TypeForeignName", ty.span, nil)
+  when c_pointer(base, _) then
+    emit_purity_tag(w, count, "Ast.TypeCPointer", ty.span, nil)
+    scan_type(w, count, base)
+  when c_array(elem, _) then
+    emit_purity_tag(w, count, "Ast.TypeCArray", ty.span, nil)
+    scan_type(w, count, elem)
+  when owned(storage) then
+    emit_purity_tag(w, count, "Ast.TypeOwned", ty.span, nil)
+    scan_type(w, count, storage)
+  when c_function(inputs, result, _) then
+    emit_purity_tag(w, count, "Ast.TypeForeignFunction", ty.span, nil)
+    for i = 1, #inputs do scan_type(w, count, inputs[i]) end
+    scan_type(w, count, result)
+  when applied(base, args) then
+    scan_type(w, count, base)
+    for i = 1, #args.items do scan_type(w, count, args.items[i]) end
+  when grouped(inner) then
+    scan_type(w, count, inner)
+  when option(inner) then
+    scan_type(w, count, inner)
+  when array(elem) then
+    scan_type(w, count, elem)
+  when qualified_array(elem, _, _) then
+    scan_type(w, count, elem)
+  when map(k, v) then
+    scan_type(w, count, k)
+    scan_type(w, count, v)
+  when callable(inputs, results) then
+    for i = 1, #inputs.fixed do scan_type(w, count, inputs.fixed[i]) end
+    const vtail? = inputs.tail
+    if vtail ~= nil then scan_type(w, count, vtail.annotation) end
+    if results ~= nil then
+      for i = 1, #results.fixed do scan_type(w, count, results.fixed[i]) end
+      const ftail? = results.tail
+      if ftail ~= nil then scan_type(w, count, ftail.annotation) end
+    end
+  when nil_type() then
+  when boolean() then
+  when integer() then
+  when float() then
+  when string() then
+  when value() then
+  when named(_) then
+  when qualified(_, _) then
+  end
+end
+
+local function scan_sig(w: strings.StringWriter, count: {integer}, sig: syntax.SignatureSyntax)
+  for i = 1, #sig.type_parameters do
+    const c? = sig.type_parameters[i].constraint
+    if c ~= nil then scan_type(w, count, c) end
+  end
+  for i = 1, #sig.parameters do scan_type(w, count, sig.parameters[i].annotation) end
+  const vtail? = sig.vararg
+  if vtail ~= nil then scan_type(w, count, vtail.annotation) end
+  const res? = sig.results
+  if res ~= nil then
+    for i = 1, #res.fixed do scan_type(w, count, res.fixed[i]) end
+    const ftail? = res.tail
+    if ftail ~= nil then scan_type(w, count, ftail.annotation) end
+  end
+end
+
+local function scan_expr(w: strings.StringWriter, count: {integer}, expr: syntax.Expr)
+  case expr.kind
+  when name(id) then
+    if id.text == "ffi" then
+      emit_purity_tag(w, count, "Ast.VarName", expr.span, "ffi")
+    end
+  when literal(_) then
+  when constructor(fields) then
+    for i = 1, #fields do
+      case fields[i]
+      when named(_, item) then scan_expr(w, count, item)
+      when keyed(k, item) then
+        scan_expr(w, count, k)
+        scan_expr(w, count, item)
+      when positional(item) then scan_expr(w, count, item)
+      end
+    end
+  when c_type(ann) then
+    emit_purity_tag(w, count, "Ast.ExpForeignType", expr.span, nil)
+    scan_type(w, count, ann)
+  when c_literal(ann, fields) then
+    emit_purity_tag(w, count, "Ast.ExpForeignLiteral", expr.span, nil)
+    scan_type(w, count, ann)
+    for i = 1, #fields do scan_expr(w, count, fields[i].expression) end
+  when cast(input, ann, _, cnt) then
+    scan_expr(w, count, input)
+    scan_type(w, count, ann)
+    if cnt ~= nil then scan_expr(w, count, cnt) end
+  when type_test(input, ann, _, cnt) then
+    scan_expr(w, count, input)
+    scan_type(w, count, ann)
+    if cnt ~= nil then scan_expr(w, count, cnt) end
+  when lambda(params, vararg, results, body) then
+    for i = 1, #params do
+      const ann? = params[i].annotation
+      if ann ~= nil then scan_type(w, count, ann) end
+    end
+    if vararg ~= nil then
+      const vann? = vararg.annotation
+      if vann ~= nil then scan_type(w, count, vann) end
+    end
+    if results ~= nil then
+      for i = 1, #results.fixed do scan_type(w, count, results.fixed[i]) end
+      const ftail? = results.tail
+      if ftail ~= nil then scan_type(w, count, ftail.annotation) end
+    end
+    scan_block(w, count, body)
+  when type_apply(input, args) then
+    scan_expr(w, count, input)
+    for i = 1, #args.items do scan_type(w, count, args.items[i]) end
+  when method_ref(recv, _, _) then
+    scan_expr(w, count, recv)
+  when dots() then
+  when dots_count() then
+  when spread(subj) then
+    scan_expr(w, count, subj)
+  when subset(recv, first, last) then
+    scan_expr(w, count, recv)
+    if first ~= nil then scan_expr(w, count, first) end
+    if last ~= nil then scan_expr(w, count, last) end
+  when unary(_, operand, _) then
+    scan_expr(w, count, operand)
+  when binary(left, _, right, _) then
+    scan_expr(w, count, left)
+    scan_expr(w, count, right)
+  when group(inner) then
+    scan_expr(w, count, inner)
+  when call(callee, args) then
+    scan_expr(w, count, callee)
+    for i = 1, #args do scan_expr(w, count, args[i]) end
+  when named_call(callee, args, _) then
+    scan_expr(w, count, callee)
+    for i = 1, #args do scan_expr(w, count, args[i].expression) end
+  when member(recv, _) then
+    scan_expr(w, count, recv)
+  when index(recv, k) then
+    scan_expr(w, count, recv)
+    scan_expr(w, count, k)
+  end
+end
+
+local function scan_stmt(w: strings.StringWriter, count: {integer}, stmt: syntax.Stmt)
+  case stmt.kind
+  when scope(body) then
+    scan_block(w, count, body)
+  when publish(storage, body) then
+    emit_purity_tag(w, count, "Ast.StatPublish", stmt.span, nil)
+    scan_expr(w, count, storage)
+    scan_block(w, count, body)
+  when adopt(token, body, _, handler, otherwise) then
+    emit_purity_tag(w, count, "Ast.StatAdopt", stmt.span, nil)
+    scan_expr(w, count, token)
+    scan_block(w, count, body)
+    scan_block(w, count, handler)
+    if otherwise ~= nil then scan_block(w, count, otherwise) end
+  when catch_block(body, _, handler) then
+    scan_block(w, count, body)
+    scan_block(w, count, handler)
+  when deferred(cleanup) then
+    scan_block(w, count, cleanup)
+  when raise_error(payload, trace) then
+    if payload ~= nil then scan_expr(w, count, payload) end
+    if trace ~= nil then scan_expr(w, count, trace) end
+  when bind(_, bindings, inits) then
+    for i = 1, #bindings do
+      const ann? = bindings[i].annotation
+      if ann ~= nil then scan_type(w, count, ann) end
+    end
+    for i = 1, #inits do scan_expr(w, count, inits[i]) end
+  when assign(targets, exprs) then
+    for i = 1, #targets do scan_expr(w, count, targets[i]) end
+    for i = 1, #exprs do scan_expr(w, count, exprs[i]) end
+  when branch(arms, otherwise) then
+    for i = 1, #arms do
+      scan_expr(w, count, arms[i].condition)
+      scan_block(w, count, arms[i].body)
+    end
+    if otherwise ~= nil then scan_block(w, count, otherwise) end
+  when case_of(subj, arms, otherwise) then
+    scan_expr(w, count, subj)
+    for i = 1, #arms do scan_block(w, count, arms[i].body) end
+    if otherwise ~= nil then scan_block(w, count, otherwise) end
+  when while_loop(cond, body) then
+    scan_expr(w, count, cond)
+    scan_block(w, count, body)
+  when repeat_loop(body, cond, _) then
+    scan_block(w, count, body)
+    scan_expr(w, count, cond)
+  when numeric_for(idx, first, last, step, body) then
+    const ann? = idx.annotation
+    if ann ~= nil then scan_type(w, count, ann) end
+    scan_expr(w, count, first)
+    scan_expr(w, count, last)
+    if step ~= nil then scan_expr(w, count, step) end
+    scan_block(w, count, body)
+  when iterate(bindings, vals, body) then
+    for i = 1, #bindings do
+      const ann? = bindings[i].annotation
+      if ann ~= nil then scan_type(w, count, ann) end
+    end
+    for i = 1, #vals do scan_expr(w, count, vals[i]) end
+    scan_block(w, count, body)
+  when break_loop() then
+  when return_values(exprs) then
+    for i = 1, #exprs do scan_expr(w, count, exprs[i]) end
+  when call(expr) then
+    scan_expr(w, count, expr)
+  end
+end
+
+local function scan_block(w: strings.StringWriter, count: {integer}, block: syntax.Block)
+  for i = 1, #block.statements do scan_stmt(w, count, block.statements[i]) end
+end
+
+local function emit_decl(w: strings.StringWriter, purity: strings.StringWriter,
+                         pcount: {integer}, d: syntax.Decl)
+  const loc_flag = d.is_local and "true" or "false"
+  case d.kind
+  when import_module(name, path, _) then
+    const modname, req = syntax.normalize_import(path)
+    w:write('{"_tag":"Ast.TopLevelImport","islocal":')
+    w:write(loc_flag)
+    w:write(',"localname":')
+    write_json_string(w, name.text)
+    w:write(',"modname":')
+    write_json_string(w, modname)
+    w:write(',"source_required":')
+    w:write(req and "true" or "false")
+    write_loc(w, d.span)
+    w:write('}')
+  when import_header(_, _) then
+    w:write('{"_tag":"Ast.TopLevelForeignImport","islocal":')
+    w:write(loc_flag)
+    write_loc(w, d.span)
+    w:write('}')
+  when raw_func(_, params, result, body, _) then
+    w:write('{"_tag":"Ast.TopLevelForeignFunc","islocal":')
+    w:write(loc_flag)
+    write_loc(w, d.span)
+    w:write('}')
+    for i = 1, #params do scan_type(purity, pcount, params[i].annotation) end
+    if result ~= nil then scan_type(purity, pcount, result) end
+    scan_block(purity, pcount, body)
+  when c_alias(_, ann) then
+    w:write('{"_tag":"Ast.TopLevelForeignTypeAlias","islocal":')
+    w:write(loc_flag)
+    write_loc(w, d.span)
+    w:write('}')
+    scan_type(purity, pcount, ann)
+  when alias(name, ann) then
+    w:write('{"_tag":"Ast.TopLevelTypeAlias","islocal":')
+    w:write(loc_flag)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',"type":')
+    emit_type(w, ann, nil)
+    write_loc(w, d.span)
+    w:write('}')
+    scan_type(purity, pcount, ann)
+  when record_type(name, fields, tps) then
+    w:write('{"_tag":"Ast.TopLevelRecord","islocal":')
+    w:write(loc_flag)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, tps)
+    w:write(',"fields":[')
+    local has_local = false
+    for i = 1, #fields do
+      if i > 1 then w:write(',') end
+      const f = fields[i]
+      if f.is_local then has_local = true end
+      w:write('{"name":')
+      write_json_string(w, f.name.text)
+      w:write(',"islocal":')
+      w:write(f.is_local and "true" or "false")
+      w:write(',"isconst":')
+      w:write(f.is_const and "true" or "false")
+      w:write(',"type":')
+      emit_type(w, f.annotation, nil)
+      w:write('}')
+      scan_type(purity, pcount, f.annotation)
+    end
+    w:write(']')
+    write_loc(w, d.span)
+    w:write('}')
+    if not d.is_local and not has_local then
+      w:write(',{"_tag":"Ast.TopLevelStatic","islocal":false,"_record_constructor":true,"class":')
+      write_json_string(w, name.text)
+      w:write(',"name":"new",')
+      emit_type_params(w, tps)
+      w:write(',"params":[')
+      for i = 1, #fields do
+        if i > 1 then w:write(',') end
+        const f = fields[i]
+        w:write('{"name":')
+        write_json_string(w, f.name.text)
+        w:write(',"type":')
+        emit_type(w, f.annotation, nil)
+        w:write('}')
+      end
+      w:write('],"rettypes":[{"_tag":"Ast.TypeName","name":')
+      write_json_string(w, name.text)
+      if #tps > 0 then
+        w:write(',"typeargs":[')
+        for i = 1, #tps do
+          if i > 1 then w:write(',') end
+          w:write('{"_tag":"Ast.TypeName","name":')
+          write_json_string(w, tps[i].name.text)
+          w:write('}')
+        end
+        w:write(']')
+      end
+      w:write('}]')
+      write_loc(w, d.span)
+      w:write('}')
+    end
+  when union_type(name, variants, tps) then
+    w:write('{"_tag":"Ast.TopLevelUnion","islocal":')
+    w:write(loc_flag)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, tps)
+    w:write(',"variants":[')
+    for i = 1, #variants do
+      if i > 1 then w:write(',') end
+      const v = variants[i]
+      w:write('{"name":')
+      write_json_string(w, v.name.text)
+      w:write(',"islocal":')
+      w:write(v.is_local and "true" or "false")
+      w:write(',"parts":[')
+      for j = 1, #v.parts do
+        if j > 1 then w:write(',') end
+        const p = v.parts[j]
+        w:write('{')
+        const pname? = p.name
+        if pname ~= nil then
+          w:write('"name":')
+          write_json_string(w, pname.text)
+          w:write(',')
+        end
+        w:write('"type":')
+        emit_type(w, p.annotation, nil)
+        w:write('}')
+        scan_type(purity, pcount, p.annotation)
+      end
+      w:write(']}')
+    end
+    w:write(']')
+    write_loc(w, d.span)
+    w:write('}')
+    for i = 1, #variants do
+      const v = variants[i]
+      w:write(',{"_tag":"Ast.TopLevelStatic","islocal":')
+      w:write((d.is_local or v.is_local) and "true" or "false")
+      w:write(',"_union_constructor":true,"class":')
+      write_json_string(w, name.text)
+      w:write(',"name":')
+      write_json_string(w, v.name.text)
+      w:write(',')
+      emit_type_params(w, tps)
+      w:write(',"params":[')
+      for j = 1, #v.parts do
+        if j > 1 then w:write(',') end
+        const p = v.parts[j]
+        w:write('{"name":')
+        const pname? = p.name
+        if pname ~= nil then
+          write_json_string(w, pname.text)
+        else
+          write_json_string(w, "_" .. strings.tostring(j))
+        end
+        w:write(',"type":')
+        emit_type(w, p.annotation, nil)
+        w:write('}')
+      end
+      w:write('],"rettypes":[{"_tag":"Ast.TypeName","name":')
+      write_json_string(w, name.text)
+      if #tps > 0 then
+        w:write(',"typeargs":[')
+        for j = 1, #tps do
+          if j > 1 then w:write(',') end
+          w:write('{"_tag":"Ast.TypeName","name":')
+          write_json_string(w, tps[j].name.text)
+          w:write('}')
+        end
+        w:write(']')
+      end
+      w:write('}]')
+      write_loc(w, v.span)
+      w:write('}')
+    end
+  when interface_type(name, members, tps) then
+    w:write('{"_tag":"Ast.TopLevelInterface","islocal":')
+    w:write(loc_flag)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, tps)
+    w:write(',"fields":[')
+    local fcount = 0
+    for i = 1, #members do
+      case members[i]
+      when field(fname, fann) then
+        if fcount > 0 then w:write(',') end
+        fcount = fcount + 1
+        w:write('{"name":')
+        write_json_string(w, fname.text)
+        w:write(',"type":')
+        emit_type(w, fann, nil)
+        w:write('}')
+        scan_type(purity, pcount, fann)
+      when method(_, _, _) then
+      end
+    end
+    w:write('],"methods":[')
+    local mcount = 0
+    for i = 1, #members do
+      case members[i]
+      when method(mname, msig, _) then
+        if mcount > 0 then w:write(',') end
+        mcount = mcount + 1
+        w:write('{"name":')
+        write_json_string(w, mname.text)
+        w:write(',')
+        emit_params(w, msig.parameters, msig.vararg)
+        w:write(',')
+        const mres? = msig.results
+        if mres ~= nil then
+          emit_returns(w, mres.fixed, mres.tail)
+        else
+          w:write('"rettypes":[]')
+        end
+        w:write('}')
+        scan_sig(purity, pcount, msig)
+      when field(_, _) then
+      end
+    end
+    w:write(']')
+    write_loc(w, d.span)
+    w:write('}')
+  when func(name, params, results, body, tps, vararg, flex) then
+    w:write('{"_tag":"Ast.TopLevelFunc","islocal":')
+    w:write(loc_flag)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, tps)
+    w:write(',')
+    emit_params(w, params, vararg)
+    w:write(',')
+    emit_returns(w, results, flex)
+    write_loc(w, d.span)
+    w:write('}')
+    for i = 1, #tps do
+      const c? = tps[i].constraint
+      if c ~= nil then scan_type(purity, pcount, c) end
+    end
+    for i = 1, #params do scan_type(purity, pcount, params[i].annotation) end
+    if vararg ~= nil then scan_type(purity, pcount, vararg.annotation) end
+    for i = 1, #results do scan_type(purity, pcount, results[i]) end
+    if flex ~= nil then scan_type(purity, pcount, flex.annotation) end
+    scan_block(purity, pcount, body)
+  when method(owner, _, name, sig, body) then
+    w:write('{"_tag":"Ast.TopLevelMethod","islocal":')
+    w:write(loc_flag)
+    w:write(',"class":')
+    write_json_string(w, owner.text)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, sig.type_parameters)
+    w:write(',')
+    emit_params(w, sig.parameters, sig.vararg)
+    w:write(',')
+    const res? = sig.results
+    if res ~= nil then
+      emit_returns(w, res.fixed, res.tail)
+    else
+      w:write('"rettypes":[]')
+    end
+    write_loc(w, d.span)
+    w:write('}')
+    scan_sig(purity, pcount, sig)
+    scan_block(purity, pcount, body)
+  when static(owner, _, name, sig, body) then
+    w:write('{"_tag":"Ast.TopLevelStatic","islocal":')
+    w:write(loc_flag)
+    w:write(',"class":')
+    write_json_string(w, owner.text)
+    w:write(',"name":')
+    write_json_string(w, name.text)
+    w:write(',')
+    emit_type_params(w, sig.type_parameters)
+    w:write(',')
+    emit_params(w, sig.parameters, sig.vararg)
+    w:write(',')
+    const res? = sig.results
+    if res ~= nil then
+      emit_returns(w, res.fixed, res.tail)
+    else
+      w:write('"rettypes":[]')
+    end
+    write_loc(w, d.span)
+    w:write('}')
+    scan_sig(purity, pcount, sig)
+    scan_block(purity, pcount, body)
+  when variable(is_const, binding, initializer) then
+    w:write('{"_tag":"Ast.TopLevelVar","islocal":')
+    w:write(loc_flag)
+    w:write(',"isconst":')
+    w:write(is_const and "true" or "false")
+    w:write(',"decl":{"name":')
+    write_json_string(w, binding.name.text)
+    const ann? = binding.annotation
+    if ann ~= nil then
+      w:write(',"type":')
+      emit_type(w, ann, nil)
+      scan_type(purity, pcount, ann)
+    end
+    w:write('}')
+    write_loc(w, d.span)
+    w:write('}')
+    if initializer ~= nil then scan_expr(purity, pcount, initializer) end
+  end
+end
+
+function parse_json(name: string, text: string): string
+  const file = source.SourceFile(name, name, text, 1)
+  const tree?, err? = parser.parse(file)
+  const w = strings.writer()
+  if tree == nil then
+    w:write('{"ok":false,"error":')
+    if err ~= nil then
+      write_json_string(w, err:format())
+    else
+      write_json_string(w, name .. ": parse error")
+    end
+    w:write('}')
+    return w:drain()
+  end
+  const purity = strings.writer()
+  const pcount = {0}
+  w:write('{"ok":true,"nodes":[')
+  for i = 1, #tree.declarations do
+    if i > 1 then w:write(',') end
+    emit_decl(w, purity, pcount, tree.declarations[i])
+  end
+  const init? = tree.initializer
+  if init ~= nil then scan_block(purity, pcount, init) end
+  if pcount[1] > 0 then
+    if #tree.declarations > 0 then w:write(',') end
+    w:write('{"_tag":"Ast.StatBlock","islocal":true,"items":[')
+    w:write(purity:drain())
+    w:write(']}')
+  end
+  w:write(']}')
+  return w:drain()
+end

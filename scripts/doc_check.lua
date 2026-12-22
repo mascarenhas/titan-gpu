@@ -133,10 +133,153 @@ local function reexec_if_needed(sdk, argv)
    os.exit(how == "exit" and code or 128 + (code or 0))
 end
 
+local function hash_hex(s)
+   local h1, h2 = 0x811c9dc5, 0x01000193
+   for i = 1, #s do
+      local b = s:byte(i)
+      h1 = ((h1 ~ b) * 0x01000193) & 0xffffffff
+      h2 = ((h2 ~ (b + (i & 0xff))) * 0x85ebca6b) & 0xffffffff
+   end
+   return ("%08x%08x"):format(h1, h2)
+end
+
+local function decode_json(text)
+   local pos, n = 1, #text
+   local escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+   local function skip_ws()
+      local _, last = text:find("^[ \t\r\n]*", pos)
+      pos = last + 1
+   end
+   local parse_val
+   local function parse_str()
+      pos = pos + 1
+      local parts = {}
+      while pos <= n do
+         local c = text:sub(pos, pos)
+         if c == '"' then pos = pos + 1; return table.concat(parts) end
+         if c == "\\" then
+            local e = text:sub(pos + 1, pos + 1)
+            if escapes[e] then
+               parts[#parts + 1] = escapes[e]
+               pos = pos + 2
+            elseif e == "u" then
+               local hex = text:sub(pos + 2, pos + 5)
+               local code = tonumber(hex, 16) or error("bad \\u escape")
+               pos = pos + 6
+               if code >= 0xD800 and code <= 0xDBFF then
+                  local low = text:match("^\\u(%x%x%x%x)", pos) or error("unpaired surrogate")
+                  local lo = tonumber(low, 16)
+                  code = 0x10000 + (code - 0xD800) * 0x400 + (lo - 0xDC00)
+                  pos = pos + 6
+               end
+               parts[#parts + 1] = utf8.char(code)
+            else
+               error("bad JSON escape")
+            end
+         else
+            parts[#parts + 1] = c
+            pos = pos + 1
+         end
+      end
+      error("unterminated JSON string")
+   end
+   parse_val = function()
+      skip_ws()
+      local c = text:sub(pos, pos)
+      if c == '"' then return parse_str()
+      elseif c == "{" then
+         pos = pos + 1
+         local obj = {}
+         skip_ws()
+         if text:sub(pos, pos) == "}" then pos = pos + 1; return obj end
+         while true do
+            skip_ws()
+            local k = parse_str()
+            skip_ws()
+            if text:sub(pos, pos) ~= ":" then error("expected ':'") end
+            pos = pos + 1
+            obj[k] = parse_val()
+            skip_ws()
+            local sep = text:sub(pos, pos)
+            pos = pos + 1
+            if sep == "}" then return obj end
+            if sep ~= "," then error("expected ',' or '}'") end
+         end
+      elseif c == "[" then
+         pos = pos + 1
+         local arr = {}
+         skip_ws()
+         if text:sub(pos, pos) == "]" then pos = pos + 1; return arr end
+         while true do
+            arr[#arr + 1] = parse_val()
+            skip_ws()
+            local sep = text:sub(pos, pos)
+            pos = pos + 1
+            if sep == "]" then return arr end
+            if sep ~= "," then error("expected ',' or ']'") end
+         end
+      elseif text:sub(pos, pos + 3) == "true" then pos = pos + 4; return true
+      elseif text:sub(pos, pos + 4) == "false" then pos = pos + 5; return false
+      elseif text:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil
+      else
+         local num = text:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+         if not num or num == "" then error("invalid JSON at " .. pos) end
+         pos = pos + #num
+         return tonumber(num)
+      end
+   end
+   local v = parse_val()
+   skip_ws()
+   if pos <= n then error("trailing JSON bytes at " .. pos) end
+   return v
+end
+
 local function load_parser(sdk)
-   package.path = sdk.root .. "/share/lua/5.5/?.lua;" .. sdk.root .. "/share/lua/5.5/?/init.lua;" .. package.path
-   package.cpath = sdk.root .. "/lib/lua/5.5/?.so;" .. sdk.root .. "/lib/lua/5.5/?.dll;" .. package.cpath
-   return require("titan-compiler.parser")
+   local windows = package.config:sub(1, 1) == "\\"
+   local ext = windows and ".dll" or ".so"
+   local dir = ROOT .. "/scripts"
+   local helper_src = dir .. "/parse_ast.titan"
+   if not file_exists(helper_src) then die("missing parser helper: " .. helper_src) end
+   local src_bytes = read_file(helper_src)
+   local tpk_path = sdk.root .. "/lib/titan/0.7/target.tpk"
+   if not file_exists(tpk_path) then die("missing target pack: " .. tpk_path) end
+   local tpk_bytes = read_file(tpk_path)
+   local tmpbase = os.getenv("TMPDIR") or os.getenv("TEMP") or "/tmp"
+   local cache = tmpbase .. "/titan-gpu-ast-" .. hash_hex(sdk.root .. "\0" .. src_bytes .. "\0" .. tpk_bytes)
+   local lib = cache .. "/parse_ast" .. ext
+   if not file_exists(lib) then
+      math.randomseed(os.time() + math.floor(os.clock() * 1000000))
+      local stage = ("%s.%06x%06x"):format(cache, math.random(0, 0xffffff), math.random(0, 0xffffff))
+      local cmd
+      if windows then
+         cmd = 'mkdir "' .. stage .. '" && "' .. sdk.titanc .. '" -o "' .. stage .. '" --tree "' .. dir .. '" parse_ast'
+      else
+         cmd = "mkdir -p " .. q(stage) .. " && env -u TITAN_PATH -u TITAN_ROOT -u TITAN_TARGET " ..
+            q("TITAN_PATH_0_7=" .. sdk.root .. "/lib/titan/0.7") .. " " ..
+            q(sdk.titanc) .. " -o " .. q(stage) .. " --tree " .. q(dir) .. " parse_ast"
+      end
+      local out, ok = run(cmd)
+      if not ok then
+         if not windows then os.execute("rm -rf " .. q(stage)) end
+         die("failed to compile " .. helper_src .. ":\n" .. out)
+      end
+      if not os.rename(stage, cache) then
+         if not windows then os.execute("rm -rf " .. q(stage)) end
+         if not file_exists(lib) then die("failed to publish parser helper at " .. cache) end
+      end
+   end
+   package.cpath = cache .. "/?" .. ext .. ";" .. sdk.root .. "/lib/lua/5.5/?" .. ext .. ";" .. package.cpath
+   require("titan")
+   require("titan-compiler.parser")
+   local mod = require("parse_ast")
+   return {
+      parse = function(name, text)
+         local res = decode_json(mod.parse_json(name, text))
+         if not res.ok then return nil, res.error end
+         return res.nodes, nil
+      end,
+      error_to_string = function(err) return tostring(err) end,
+   }
 end
 
 ----------------------------------------------------------------------------- problems & scratch dir
@@ -260,7 +403,7 @@ local function extract_decls_from_ast(ast, mod, default_imports)
    local decls = {}
    for _, node in ipairs(ast) do
       local tag = node._tag
-      if not node.islocal and not node._record_constructor then
+      if not node.islocal and not node._record_constructor and not node._union_constructor then
          ctx.typeparams = typeparams_of(node)
          local _, tps = typeparams_of(node)
          if tag == "Ast.TopLevelFunc" then

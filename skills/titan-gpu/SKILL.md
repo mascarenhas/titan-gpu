@@ -1,6 +1,6 @@
 ---
 name: titan-gpu
-description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.7.0+ with titan-gpu 0.2 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
+description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.7.x with titan-gpu 0.3 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
 ---
 
 # Using `titan-gpu`

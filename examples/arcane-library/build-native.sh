@@ -1,6 +1,6 @@
 #!/bin/sh
 # Native build, linked against the compiled providers: titan-gpu (gpu, gpu.batch, gpu.cui, ...)
-# and titan-cui 0.3.0 with its GPU seam. Override the checkouts with GPU_ROOT / CUI_ROOT.
+# and titan-cui 0.5.0 with its GPU seam. Override the checkouts with GPU_ROOT / CUI_ROOT.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 gpu_root=${GPU_ROOT:-$(cd "$here/../.." && pwd)}

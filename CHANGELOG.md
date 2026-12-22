@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 (2026-12-21)
+
+Titan 0.7.0 (ABI 3) compatibility release. Requires **Titan 0.7**
+(`titan ~> 0.7`, `titan-browser ~> 0.7`) and **titan-cui 0.5**
+(`titan-cui ~> 0.5`, `titan-cui-browser ~> 0.5`). The browser companion must
+match `0.3.0`. Users on Titan 0.6 should stay on `titan-gpu` `0.2.1`
+(`luarocks install titan-gpu 0.2.1` and `luarocks install titan-gpu-browser 0.2.1`).
+
+- **Titan 0.7.0 (ABI 3) toolchain & packaging:** Bumped `titan-gpu` and
+  `titan-gpu-browser` to `0.3.0-1` (`titan-gpu == 0.3.0`), updated module paths
+  to `0.7` / `TITAN_PATH_0_7`, and updated `cmd_consumer` to require the real
+  0.7 standard provider files (`titan.so`/`titan.a` on Unix, `titan.dll` on
+  Windows).
+- **Browser compressed trace support:** Tracked `.wasm.trace.gz` in `.gitignore`
+  and updated docs, examples, CI, and smoke checks for Titan 0.7's compressed
+  trace sidecars and symbolized `file:line` error reporting.
+
 ## 0.2.1 (2026-12-13)
 
 - Widen `titan-cui` / `titan-cui-browser` dependency bounds to
