@@ -45,7 +45,7 @@ jobs:
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
             build-essential ca-certificates cmake curl git gnupg libreadline-dev libssl-dev \
-            lsb-release ninja-build pkg-config unzip zip \
+            lsb-release ninja-build pkg-config unzip zip zlib1g-dev \
             libegl-dev libgl-dev libgbm-dev libgl1-mesa-dri mesa-vulkan-drivers \
             libx11-dev libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols \
             xvfb xauth cage
@@ -177,6 +177,7 @@ jobs:
           {
             echo "WASI_SDK_PATH=$tools/wasi-sdk-34.0-x86_64-linux"
             echo "BINARYEN_ROOT=$tools/binaryen-version_133"
+            echo "WASM_OPT=$tools/binaryen-version_133/bin/wasm-opt"
           } >> "$GITHUB_ENV"
 
       - name: Ensure Node 26 is active
@@ -390,9 +391,9 @@ jobs:
           msystem: CLANG64
           location: C:/gpu-msys2
           cache: true
-          update: false
+          update: true
           install: >-
-            git make perl curl tar unzip
+            git make perl curl tar unzip diffutils
             mingw-w64-clang-x86_64-7zip
             mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
