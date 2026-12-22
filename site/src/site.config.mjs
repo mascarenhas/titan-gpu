@@ -30,7 +30,7 @@ export const SITE = {
     "Portable render-pass 2D/3D GPU library for Titan: OpenGL 3.3 core / ES 3 natively with zero GL linker dependencies and WebGL2 in the browser with zero-copy titan-cui viewports.",
   logoSrc: "/assets/titan-logo.svg",
   version: VERSION,
-  // Matches the rockspec constraint (`titan >= 0.6.6, < 0.7`).
+  // Matches the rockspec constraint (`titan ~> 0.7`).
   titanSeries: SOURCES.gpu.titanSeries,
   titanMinimum: SOURCES.gpu.titanMinimum,
   versionBadge: `v${VERSION}`,

@@ -4,8 +4,8 @@ This guide shows how to compile a `titan-gpu` application to WebAssembly with `t
 
 ## Prerequisites
 
-- Titan `>= 0.6.6, < 0.7` and `titan-browser >= 0.6.6, < 0.7`, with `wasi-sdk` 34 (`WASI_SDK_PATH`) and Binaryen 133.
-- `titan-cui-browser >= 0.3.0, < 0.5` (when importing `gpu.cui` or `cui.*`).
+- Titan `~> 0.7` and `titan-browser ~> 0.7`, with `wasi-sdk` 34 (`WASI_SDK_PATH`) and Binaryen 133.
+- `titan-cui-browser ~> 0.5` (when importing `gpu.cui` or `cui.*`).
 - `titan-gpu-browser`:
 
 ```sh
@@ -13,9 +13,9 @@ luarocks install titan-gpu
 luarocks install titan-gpu-browser
 ```
 
-`titan-gpu-browser` installs `gpu.a` and the generated reflection manifests into `$(titanc --print-root)/lib/titan-browser/0.6/`:
+`titan-gpu-browser` installs `gpu.a` and the generated reflection manifests into `$(titanc --print-root)/lib/titan-browser/0.7/`:
 
-| Installed path (`lib/titan-browser/0.6/`) | Repository checkout path | Grants |
+| Installed path (`lib/titan-browser/0.7/`) | Repository checkout path | Grants |
 | --- | --- | --- |
 | `gpu/webgl.bindings.mjs` | `web/gpu-webgl.bindings.mjs` | Only the WebGL2 calls `gpu` draws with, plus `WebGLActiveInfo` (`name`, `size`, `type`) |
 | `gpu/capture.bindings.mjs` | `web/gpu-capture.bindings.mjs` | `readPixels` only, opt-in for `Device:read_pixels` |
@@ -24,21 +24,22 @@ Neither manifest grants DOM access, `getExtension`, canvas creation, or arbitrar
 
 ## 1. Compile the WebAssembly image
 
-Match `TITAN_BUILD_PROFILE` to the installed browser SDK, then compile your program with `-T browser`:
+Compile your program with `-T browser`:
 
 ```sh
-export TITAN_BUILD_PROFILE="$(cat "$(titanc --print-root)/lib/titan-browser/0.6/build-profile")"
 titanc -T browser --tree src -o out --exe out/app.mjs main
 ```
+
+`titanc -T browser` follows the build profile sealed into the installed browser SDK's `target.tpk` (`lib/titan-browser/0.7/build-profile` records it).
 
 Copy the staged browser manifests next to `out/app.mjs` (include `cui/` if your app uses `gpu.cui` / `cui.app`):
 
 ```sh
-cp -r "$(titanc --print-root)/lib/titan-browser/0.6/gpu" out/
-cp -r "$(titanc --print-root)/lib/titan-browser/0.6/cui" out/   # if using gpu.cui
+cp -r "$(titanc --print-root)/lib/titan-browser/0.7/gpu" out/
+cp -r "$(titanc --print-root)/lib/titan-browser/0.7/cui" out/   # if using gpu.cui
 ```
 
-Deploy `out/app.mjs`, `out/app.wasm`, `out/app.wasm.trace`, and the copied manifest directories together over HTTP(S).
+Deploy `out/app.mjs`, `out/app.wasm`, `out/app.wasm.trace.gz`, and the copied manifest directories together over HTTP(S).
 
 ## 2. Compose the WebGL2 grant manifests
 

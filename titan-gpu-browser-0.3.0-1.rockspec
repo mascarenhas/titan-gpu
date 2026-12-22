@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-gpu-browser"
-version = "0.2.1-1"
+version = "0.3.0-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan-gpu.git",
-   tag = "v0.2.1",
+   tag = "v0.3.0",
 }
 description = {
    summary = "Browser (WebAssembly) provider of the titan-gpu modules",
@@ -22,14 +22,14 @@ the toolchain every titan-browser build needs (wasi-sdk 34).
 }
 dependencies = {
    "lua ~> 5.5",
-   "titan-gpu == 0.2.1",
-   "titan-browser >= 0.6.6, < 0.7",
-   "titan-cui-browser >= 0.3.0, < 0.5",
+   "titan-gpu == 0.3.0",
+   "titan-browser ~> 0.7",
+   "titan-cui-browser ~> 0.5",
 }
 
 -- The build profile is the browser SDK's own unless TITAN_BUILD_PROFILE says otherwise;
 -- WASI_SDK_PATH and TITAN_JOBS pass through. `stage-browser` copies gpu.a and the manifests
--- into dist/browser/, which titan-install publishes below lib/titan-browser/0.6/.
+-- into dist/browser/, which titan-install publishes below lib/titan-browser/0.7/.
 build = {
    type = "command",
    build_command = '"$(LUA)" scripts/build_gpu.lua build --target browser --titanc "$(SCRIPTS_DIR)/titanc" --output build/rock-browser',

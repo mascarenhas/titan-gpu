@@ -48,7 +48,7 @@
 --                     ($GPU_CUI_WEBGL_BINDINGS, else ../titan-cui/gen/browser/ next to this tree)
 --   --display LIST    cui-test: x11, wayland, cocoa, win32 (default: per host OS)
 --   --cui DIR         a titan-cui provider directory (cui.so/cui.a, or the browser cui.a) for
---                     gpu.cui, the examples and tests-cui, put first on TITAN_PATH_0_6; default:
+--                     gpu.cui, the examples and tests-cui, put first on TITAN_PATH_0_7; default:
 --                     cui as installed in the SDK tree
 --   --from DIR        stage, stage-browser: the build output to take
 --   --to DIR          stage: the rock's prefix; stage-browser: its dist/browser directory
@@ -224,7 +224,7 @@ local function parse_args(argv)
    if not o.displays then o.displays = default_displays(o.platform) end
    o.out = o.output or (o.root .. "/" .. o.platform .. "-" .. o.profile)
    o.env = { "TITAN_BUILD_PROFILE=" .. o.profile }
-   if o.cui then o.env[#o.env + 1] = "TITAN_PATH_0_6=" .. o.cui .. ";;" end
+   if o.cui then o.env[#o.env + 1] = "TITAN_PATH_0_7=" .. o.cui .. ";;" end
    return o
 end
 
@@ -237,7 +237,7 @@ end
 
 local function with_gpu_provider(o)
    local path = o.out .. (o.cui and (";" .. o.cui) or "") .. ";;"
-   return { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_6=" .. path }
+   return { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_7=" .. path }
 end
 
 local function c_sources(list)
@@ -596,7 +596,7 @@ local function cmd_cui_test(o)
       io.flush()
       local env = { "CUI_BACKEND=" .. d, "GPU_CUI_DISPLAY=" .. d }
       -- The suites load cui's provider at run time too.
-      if o.cui then env[#env + 1] = "TITAN_PATH_0_6=" .. o.cui .. ";;" end
+      if o.cui then env[#env + 1] = "TITAN_PATH_0_7=" .. o.cui .. ";;" end
       if os.getenv("GPU_SHOTS") then env[#env + 1] = "GPU_SHOTS=" .. os.getenv("GPU_SHOTS") end
       local ok
       if d == "x11" or d == "wayland" then
@@ -634,7 +634,7 @@ local function find_cui_browser_bindings(o)
    end
    candidates[#candidates + 1] = ROOT .. "/../titan-cui/gen/browser"
    local sdk_root = capture({ o.titanc, "--print-root" }):gsub("[\r\n]+$", "")
-   candidates[#candidates + 1] = sdk_root .. "/lib/titan-browser/0.6/cui"
+   candidates[#candidates + 1] = sdk_root .. "/lib/titan-browser/0.7/cui"
    for _, dir in ipairs(candidates) do
       if file_exists(dir .. "/cui.bindings.mjs")
          and file_exists(dir .. "/cui-page.bindings.mjs")
@@ -702,25 +702,23 @@ end
 local function cmd_consumer(o)
    if o.target == "browser" then fail("consumer is native here") end
    local sdk_root = capture({ o.titanc, "--print-root" }):gsub("[\r\n]+$", "")
-   local sdk_lib = sdk_root .. "/lib/titan/0.6"
+   local sdk_lib = sdk_root .. "/lib/titan/0.7"
    local isolated = o.out .. "/consumer-titan-only"
    if not WINDOWS then os.execute("rm -rf " .. quote(isolated)) end
    mkdir_p_early(isolated)
-   local titan_files = WINDOWS and { "titan.dll", "libtitan.a", "libtitan.dll.a", "titan.lib", "sdk-digests" }
-                                or { "titan.so", "titan.a", "libtitan.a", "sdk-digests" }
+   local titan_files = WINDOWS and { "titan.dll" } or { "titan.so", "titan.a" }
    for _, f in ipairs(titan_files) do
       local src_path = sdk_lib .. "/" .. f
-      if file_exists(src_path) then
-         if WINDOWS then
-            write_file(isolated .. "/" .. f, read_file(src_path) or fail("missing " .. src_path))
-         else
-            run({ "ln", "-sf", src_path, isolated .. "/" .. f })
-         end
+      if not file_exists(src_path) then fail("missing Titan SDK provider: " .. src_path) end
+      if WINDOWS then
+         write_file(isolated .. "/" .. f, read_file(src_path) or fail("missing " .. src_path))
+      else
+         run({ "ln", "-sf", src_path, isolated .. "/" .. f })
       end
    end
    local titan_path = o.out .. ";" .. isolated
-   local run_path = WINDOWS and ("!;!/../lib/titan/0.6;" .. titan_path) or titan_path
-   local env = { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_6=" .. titan_path }
+   local run_path = WINDOWS and ("!;!/../lib/titan/0.7;" .. titan_path) or titan_path
+   local env = { "TITAN_BUILD_PROFILE=" .. o.profile, "TITAN_PATH_0_7=" .. titan_path }
    local modes = WINDOWS and { "dynamic" } or { "dynamic", "static" }
    local exe_suffix = WINDOWS and ".exe" or ""
    for _, mode in ipairs(modes) do
@@ -730,7 +728,7 @@ local function cmd_consumer(o)
       if mode == "static" then argv[#argv + 1] = "--static" end
       argv[#argv + 1] = "main"
       run(argv, env)
-      run({ exe }, { "TITAN_PATH_0_6=" .. run_path })
+      run({ exe }, { "TITAN_PATH_0_7=" .. run_path })
       if o.platform == "linux" then
          local dyn = capture({ "readelf", "-d", exe })
          for lib in dyn:gmatch("%(NEEDED%)%s+Shared library: %[([^%]]+)%]") do
@@ -745,7 +743,7 @@ local function cmd_consumer(o)
             end
          end
       end
-      io.write("consumer (", mode, "): ", exe, " built and ran with zero cui on TITAN_PATH_0_6\n")
+      io.write("consumer (", mode, "): ", exe, " built and ran with zero cui on TITAN_PATH_0_7\n")
    end
 end
 
@@ -808,7 +806,7 @@ local function cmd_stage(o)
 end
 
 -- The browser rock: gpu.a (every member WebAssembly) into <to> (dist/browser) and the
--- manifests into <to>/gpu/, which titan-install publishes below lib/titan-browser/0.6/.
+-- manifests into <to>/gpu/, which titan-install publishes below lib/titan-browser/0.7/.
 local function cmd_stage_browser(o)
    local from, to = o.from or fail("stage-browser needs --from DIR"), o.to or fail("stage-browser needs --to DIR")
    local archive_path = from .. "/gpu.a"

@@ -1,8 +1,8 @@
 # titan-gpu
 
-Portable render-pass 2D/3D GPU rendering for Titan (`>= 0.6.6, < 0.7`):
+Portable render-pass 2D/3D GPU rendering for Titan (`~> 0.7`):
 OpenGL 3.3 core and OpenGL ES 3.0 natively, WebGL2 in the browser, and
-zero-copy viewports inside `titan-cui` (`>= 0.3.0, < 0.5`).
+zero-copy viewports inside `titan-cui` (`~> 0.5`).
 
 Every native OpenGL entry point is resolved at run time through the context
 owner's loader (`cui.app`, `cui.hud`, SDL, GLFW, or EGL); the native provider
@@ -64,8 +64,8 @@ a bare `{ ... }` argument in Titan is a named call.
 
 ## Installation
 
-Install the native rock (which depends on `titan >= 0.6.6, < 0.7` and
-`titan-cui >= 0.3.0, < 0.5`), and optionally the browser companion rock:
+Install the native rock (which depends on `titan ~> 0.7` and
+`titan-cui ~> 0.5`), and optionally the browser companion rock:
 
 ```sh
 luarocks install titan-gpu
@@ -73,7 +73,7 @@ luarocks install titan-gpu-browser   # optional: WebAssembly / WebGL2 target
 ```
 
 `titan-gpu-browser` installs `gpu.a` and two generated WebGL2 grant manifests
-under `$(titanc --print-root)/lib/titan-browser/0.6/gpu/`:
+under `$(titanc --print-root)/lib/titan-browser/0.7/gpu/`:
 
 | Installed manifest | Source checkout path | Grants |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ for full browser packaging and context-loss recovery.
 
 ## Building and testing from a checkout
 
-Requires Titan 0.6.6 (`titanc` on `PATH`); browser targets also require the
+Requires Titan 0.7.0 (`titanc` on `PATH`); browser targets also require the
 Titan browser SDK, wasi-sdk 34 (`WASI_SDK_PATH`), `titan-dts-gen`, Node 26+
 (`TITAN_NODE`), and headless Chromium (`TITAN_CHROME`).
 
@@ -123,7 +123,7 @@ make cui-test CUI=DIR               # gpu.cui + isometric room (linux: Xvfb X11 
 make examples CUI=DIR               # build native examples: viewport-demo, gpu-only, and gravity-assist
 make browser-examples CUI_BROWSER=DIR # build browser gravity-assist into build/browser-*/examples/gravity-assist/www
 make gravity-test CUI=DIR CUI_BROWSER=DIR CHROME=... # build and run gravity-assist X11/Wayland/Chromium oracle suite
-make consumer                       # build/run examples/gpu-only without cui on TITAN_PATH_0_6 (dynamic & --static)
+make consumer                       # build/run examples/gpu-only without cui on TITAN_PATH_0_7 (dynamic & --static)
 lua scripts/doc_check.lua           # verify 100% reference coverage & strict-lint all doc snippets
 ```
 

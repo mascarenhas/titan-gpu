@@ -11,7 +11,7 @@ frames=$2
 shift 2
 npath="$gpu/build/linux-production"
 [ -d "$cui/build/linux-production" ] && npath="$npath;$cui/build/linux-production"
-export TITAN_PATH_0_6="$npath;;"
+export TITAN_PATH_0_7="$npath;;"
 mkdir -p "$here/shots" "$here/build"
 CUI_BACKEND=x11 CUI_SCREENSHOT="$here/shots/$name.png" CUI_SCREENSHOT_FRAMES="$frames" \
   timeout 300 xvfb-run -a -s "-screen 0 1280x800x24" "$here/build/native/arcane-library" \

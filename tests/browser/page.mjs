@@ -35,8 +35,8 @@ async function main() {
     composed = { bindings: custom, reflection: { version: 1, brands: [] } };
   }
   const { default: create } = await import(cfg.image);
-  const instance = create({ ...composed, directBlobBorrow: true, stdout: sink(state.out), stderr: sink(state.err),
-                            env: cfg.env ?? {} });
+  const instance = create({ ...composed, requireTrace: true, directBlobBorrow: true,
+                            stdout: sink(state.out), stderr: sink(state.err), env: cfg.env ?? {} });
   try {
     await instance.initialize();
     state.status = "running";

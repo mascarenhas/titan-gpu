@@ -17,8 +17,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   LUA_RELEASE: v5.5.1-1
   LUAROCKS_VERSION: "3.13.0"
-  TITAN_SERIES: "0.6"
-  CUI_SERIES: "0.4"
+  TITAN_SERIES: "0.7"
+  CUI_SERIES: "0.5"
+  TITAN_NODE_VERSION: "26.15.0"
   TITAN_BUILD_PROFILE: validation
 
 jobs:
@@ -43,11 +44,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-            build-essential ca-certificates curl git libreadline-dev libssl-dev pkg-config unzip \
+            build-essential ca-certificates cmake curl git gnupg libreadline-dev libssl-dev \
+            lsb-release ninja-build pkg-config unzip zip zlib1g-dev \
             libegl-dev libgl-dev libgbm-dev libgl1-mesa-dri mesa-vulkan-drivers \
             libx11-dev libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols \
-            xvfb xauth cage clang
+            xvfb xauth cage
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-dlltool llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
           echo "TITAN_PREFIX=$RUNNER_TEMP/titan-sdk" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Verify Node 26 JSPI support
+        run: |
+          node --version
+          node -e "if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function') process.exit(1)"
 
       - name: Resolve latest Titan and titan-cui rocks
         id: rocks
@@ -122,8 +143,10 @@ jobs:
         run: &validate-unix-sdk |
           set -euo pipefail
           test -x "$TITAN_PREFIX/bin/titanc"
-          test -s "$TITAN_PREFIX/lib/titan/0.6/titan.a"
-          test -s "$TITAN_PREFIX/lib/titan/0.6/cui.so"
+          test -s "$TITAN_PREFIX/lib/titan/0.7/titan.a"
+          test -s "$TITAN_PREFIX/lib/titan/0.7/lib/titan-runtime.a"
+          test -s "$TITAN_PREFIX/lib/titan/0.7/cui.so"
+          test "$(cat "$TITAN_PREFIX/lib/titan/0.7/build-profile")" = "$TITAN_BUILD_PROFILE"
           test "$("$TITAN_PREFIX/bin/titanc" --print-root)" = "$TITAN_PREFIX"
           echo "$TITAN_PREFIX/bin" >> "$GITHUB_PATH"
 
@@ -154,12 +177,13 @@ jobs:
           {
             echo "WASI_SDK_PATH=$tools/wasi-sdk-34.0-x86_64-linux"
             echo "BINARYEN_ROOT=$tools/binaryen-version_133"
+            echo "WASM_OPT=$tools/binaryen-version_133/bin/wasm-opt"
           } >> "$GITHUB_ENV"
 
-      - name: Install Node 26
+      - name: Ensure Node 26 is active
         uses: actions/setup-node@v4
         with:
-          node-version: "26"
+          node-version: ${{ env.TITAN_NODE_VERSION }}
 
       - name: Install headless Chrome
         run: |
@@ -199,11 +223,11 @@ jobs:
         run: |
           make gen-check
           make browser lint-browser
-          make browser-test CUI_WEBGL="$TITAN_PREFIX/lib/titan-browser/0.6/cui/cui-webgl.bindings.mjs"
+          make browser-test CUI_WEBGL="$TITAN_PREFIX/lib/titan-browser/0.7/cui/cui-webgl.bindings.mjs"
           node tests-cui/browser/run.mjs \
             --gpu-provider "build/browser-$TITAN_BUILD_PROFILE" \
-            --cui-provider "$TITAN_PREFIX/lib/titan-browser/0.6" \
-            --cui-bindings "$TITAN_PREFIX/lib/titan-browser/0.6/cui"
+            --cui-provider "$TITAN_PREFIX/lib/titan-browser/0.7" \
+            --cui-bindings "$TITAN_PREFIX/lib/titan-browser/0.7/cui"
           make doc-check
       - name: Dual-rock package smoke (native + browser)
         env:
@@ -224,13 +248,32 @@ jobs:
     steps:
       - name: Install build prerequisites
         run: |
-          brew install make openssl@3 pkgconf readline
+          brew install llvm cmake make openssl@3 pkgconf readline
+          llvm_prefix="$(brew --prefix llvm)"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
           {
+            echo "LLVM_PREFIX=$llvm_prefix"
+            echo "CC=$llvm_prefix/bin/clang"
+            echo "AR=$llvm_prefix/bin/llvm-ar"
+            echo "RANLIB=$llvm_prefix/bin/llvm-ranlib"
+            echo "TITAN_CLANG=$llvm_prefix/bin/clang"
+            echo "TITAN_AR=$llvm_prefix/bin/llvm-ar"
+            echo "OPENSSL_PREFIX=$(brew --prefix openssl@3)"
             echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
+            echo "SDKROOT=$(xcrun --show-sdk-path)"
             echo "TMPDIR=$(mktemp -d /private/tmp/gpu-ci.XXXXXX)"
             echo "TITAN_PREFIX=$RUNNER_TEMP/titan-sdk"
           } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Verify Node 26 JSPI support
+        run: |
+          node --version
+          node -e "if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function') process.exit(1)"
 
       - uses: actions/checkout@v6
         with:
@@ -333,14 +376,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Export Node 26 directory for MSYS2 CLANG64
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $nodeDir = Split-Path -Parent (Get-Command node).Source
+          "TITAN_NODE_WIN_DIR=$nodeDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
           location: C:/gpu-msys2
           cache: true
-          update: false
+          update: true
           install: >-
-            git make perl curl tar unzip
+            git make perl curl tar unzip diffutils
             mingw-w64-clang-x86_64-7zip
             mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
@@ -439,6 +493,7 @@ jobs:
           cp "$sources/luarocks/luarocks-$LUAROCKS_VERSION-windows-64/luarocks.exe" "$sdk/bin/luarocks.exe"
           win_tmp=$(cygpath -w "$tmp_dir")
           TEMP="$win_tmp" TMP="$win_tmp" CC="clang.exe" \
+            PATH="$sdk/bin:/clang64/bin:$(cygpath -u "$TITAN_NODE_WIN_DIR"):$PATH" \
             "$sdk/bin/luarocks.exe" --lua-version=5.5 --tree="$win_prefix" \
             install titan "$TITAN_ROCK_VERSION"
           TEMP="$win_tmp" TMP="$win_tmp" CC="clang.exe" \
@@ -451,8 +506,10 @@ jobs:
           sdk=$(cygpath -u "$TITAN_PREFIX")
           win_prefix=$(cygpath -m "$TITAN_PREFIX")
           test -x "$sdk/bin/titanc.exe"
-          test -f "$sdk/lib/titan/0.6/titan.dll"
-          test -f "$sdk/lib/titan/0.6/cui.dll"
+          test -f "$sdk/lib/titan/0.7/titan.dll"
+          test -f "$sdk/lib/titan/0.7/lib/titan-runtime.a"
+          test -f "$sdk/lib/titan/0.7/cui.dll"
+          test "$(tr -d '\r' < "$sdk/lib/titan/0.7/build-profile")" = "$TITAN_BUILD_PROFILE"
           root=$("$sdk/bin/titanc.exe" --print-root | tr -d '\r')
           test "$(cygpath -m "$root")" = "$win_prefix"
 

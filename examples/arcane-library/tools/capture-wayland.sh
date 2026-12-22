@@ -10,7 +10,7 @@ frames=$2
 shift 2
 npath="$gpu/build/linux-production"
 [ -d "$cui/build/linux-production" ] && npath="$npath;$cui/build/linux-production"
-export TITAN_PATH_0_6="$npath;;"
+export TITAN_PATH_0_7="$npath;;"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$(mktemp -d)}"
 mkdir -p "$here/shots" "$here/build"
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman CUI_BACKEND=wayland \

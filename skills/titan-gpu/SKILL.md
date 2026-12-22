@@ -1,11 +1,11 @@
 ---
 name: titan-gpu
-description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.6.6+ with titan-gpu 0.2 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
+description: Build, review, and test portable 2D/3D GPU rendering in Titan 0.7.x with titan-gpu 0.3 (gpu, gpu.math, gpu.mesh, gpu.batch, gpu.cui) and titan-gpu-browser on native OpenGL 3.3 core / ES 3.0 and browser WebGL2. Covers ContextOwner epochs and ticketed passes, std140 uniform_block, immutable pipelines, allocation-opaque Targets, zero-copy gpu.cui Viewports and Interaction state, browser reflection grant manifests, WEBGL_lose_context recovery, and standalone / cui.hud host integration.
 ---
 
 # Using `titan-gpu`
 
-Load `titan-programmer` first for Titan syntax (and `titan-cui` when combining with CUI widgets). Operational guide for `titan-gpu 0.2` on Titan `0.6.6+`: native OpenGL 3.3 core / OpenGL ES 3.0 plus the browser companion rock `titan-gpu-browser` (WebGL2).
+Load `titan-programmer` first for Titan syntax (and `titan-cui` when combining with CUI widgets). Operational guide for `titan-gpu 0.3` on Titan `0.7.0+`: native OpenGL 3.3 core / OpenGL ES 3.0 plus the browser companion rock `titan-gpu-browser` (WebGL2).
 
 ## Navigate the manual
 
@@ -127,7 +127,7 @@ end
 
 ## Browser grants and hosting
 
-Install `titan-gpu-browser` (source rock; reinstall after upgrading `titan-browser` or `titan-cui-browser`), compile with `titanc -T browser`, copy `$(titanc --print-root)/lib/titan-browser/0.6/gpu/` next to the page, compose `gpu/webgl.bindings.mjs` (`web/gpu-webgl.bindings.mjs` in a checkout) with the context owner's bindings, and pass **`directBlobBorrow: true`** to `create(...)`:
+Install `titan-gpu-browser` (source rock; reinstall after upgrading `titan-browser` or `titan-cui-browser`), compile with `titanc -T browser`, copy `$(titanc --print-root)/lib/titan-browser/0.7/gpu/` next to the page, compose `gpu/webgl.bindings.mjs` (`web/gpu-webgl.bindings.mjs` in a checkout) with the context owner's bindings, and pass **`directBlobBorrow: true`** to `create(...)`:
 
 - Omit `gpu/capture.bindings.mjs` unless the page explicitly authorizes `Device:read_pixels`; without it, `read_pixels` raises `gpu.gl_error` and leaves the device live.
 - Every guest sharing one `WebGL2RenderingContext` shares the union of composed grants for that context.
