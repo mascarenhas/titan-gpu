@@ -244,9 +244,9 @@ local function load_parser(sdk)
    local tpk_path = sdk.root .. "/lib/titan/0.7/target.tpk"
    if not file_exists(tpk_path) then die("missing target pack: " .. tpk_path) end
    local tpk_bytes = read_file(tpk_path)
-   local tmpbase = os.getenv("TMPDIR") or os.getenv("TEMP") or "/tmp"
-   local cache = tmpbase .. "/titan-gpu-ast-" .. hash_hex(sdk.root .. "\0" .. src_bytes .. "\0" .. tpk_bytes)
-   local lib = cache .. "/parse_ast" .. ext
+   local cache_root = absolute_path(ROOT) .. (windows and "\\build\\.parse-ast-cache" or "/build/.parse-ast-cache")
+   local cache = cache_root .. (windows and "\\" or "/") .. hash_hex(sdk.root .. "\0" .. src_bytes .. "\0" .. tpk_bytes)
+   local lib = cache .. (windows and "\\parse_ast" or "/parse_ast") .. ext
    if not file_exists(lib) then
       math.randomseed(os.time() + math.floor(os.clock() * 1000000))
       local stage = ("%s.%06x%06x"):format(cache, math.random(0, 0xffffff), math.random(0, 0xffffff))
@@ -254,7 +254,7 @@ local function load_parser(sdk)
       if windows then
          cmd = 'mkdir "' .. stage .. '" && "' .. sdk.titanc .. '" -o "' .. stage .. '" --tree "' .. dir .. '" parse_ast'
       else
-         cmd = "mkdir -p " .. q(stage) .. " && env -u TITAN_PATH -u TITAN_ROOT -u TITAN_TARGET " ..
+         cmd = "mkdir -p " .. q(cache_root) .. " && mkdir -p " .. q(stage) .. " && env -u TITAN_PATH -u TITAN_ROOT -u TITAN_TARGET " ..
             q("TITAN_PATH_0_7=" .. sdk.root .. "/lib/titan/0.7") .. " " ..
             q(sdk.titanc) .. " -o " .. q(stage) .. " --tree " .. q(dir) .. " parse_ast"
       end
