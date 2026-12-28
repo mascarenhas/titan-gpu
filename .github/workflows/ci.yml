@@ -163,7 +163,7 @@ jobs:
           make test API=core,es
           make cui-test DISPLAYS=x11,wayland
 
-      - name: Install browser toolchain (wasi-sdk 34, Binaryen 133, Node 26, headless Chrome)
+      - name: Install browser toolchain (wasi-sdk 34; titan-browser >= 0.7.4 auto-fetches Binaryen)
         run: |
           set -euo pipefail
           tools=$RUNNER_TEMP/browser-tools
@@ -171,14 +171,7 @@ jobs:
           curl -fL --retry 3 -o "$tools/wasi-sdk.tar.gz" \
             https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
           tar -xzf "$tools/wasi-sdk.tar.gz" -C "$tools"
-          curl -fL --retry 3 -o "$tools/binaryen.tar.gz" \
-            https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
-          tar -xzf "$tools/binaryen.tar.gz" -C "$tools"
-          {
-            echo "WASI_SDK_PATH=$tools/wasi-sdk-34.0-x86_64-linux"
-            echo "BINARYEN_ROOT=$tools/binaryen-version_133"
-            echo "WASM_OPT=$tools/binaryen-version_133/bin/wasm-opt"
-          } >> "$GITHUB_ENV"
+          echo "WASI_SDK_PATH=$tools/wasi-sdk-34.0-x86_64-linux" >> "$GITHUB_ENV"
 
       - name: Ensure Node 26 is active
         uses: actions/setup-node@v4
